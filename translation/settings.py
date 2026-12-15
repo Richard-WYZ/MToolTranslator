@@ -6,6 +6,8 @@ import sys
 from copy import deepcopy
 from pathlib import Path
 
+from translation.endpoint_types import normalize_endpoint_types
+
 
 FALLBACK_CONFIG = {
     "prompts": ["professional", "academic", "uncensored"],
@@ -357,8 +359,6 @@ def _apply_dotenv(
             env["THIRD_PARTY_API_MODEL_PROTOCOLS"]
         )
     if env.get("THIRD_PARTY_API_MODEL_ENDPOINTS"):
-        from translation.models.protocols import normalize_endpoint_types
-
         try:
             endpoints = json.loads(env["THIRD_PARTY_API_MODEL_ENDPOINTS"])
         except (TypeError, ValueError):
