@@ -4,10 +4,35 @@ from typing import Any
 
 from translation.config import default_model, disabled_models, model_provider, ollama_host, ollama_manual_models, third_party_api_config
 from translation.models import api_client, ollama_client
+from translation.models.providers import allow_keyless_api
 
 
 API_PREFIX = "api:"
 OLLAMA_PREFIX = "ollama:"
+_legacy_output_catalog: dict[tuple[str, str], dict[str, list[str]]] = {}
+
+
+def configured_non_text_outputs(*, inspect_local: bool = False, refresh: bool = False) -> dict[str, list[str]]:
+    """Read explicit output metadata, backfilling older local Magpie profiles in memory."""
+    cfg = third_party_api_config()
+    if "non_text_outputs" in cfg:
+        return dict(cfg["non_text_outputs"])
+    url = str(cfg.get("base_url") or "")
+    if cfg.get("preset") != "magpie" or not allow_keyless_api("magpie", url):
+        return {}
+    key = (str(cfg.get("profile_id") or ""), url)
+    if inspect_local and (refresh or key not in _legacy_output_catalog):
+        try:
+            # The local catalog accepts the app identifier. No stored credential,
+            # external service or inference request is needed for this upgrade.
+            rows = api_client.discover_models(timeout=2, config={"preset": "magpie", "base_url": url, "style": "openai"})
+            _legacy_output_catalog[key] = {
+                str(row["name"]).removeprefix(API_PREFIX): row["non_text_outputs"]
+                for row in rows if row.get("non_text_outputs")
+            }
+        except (OSError, RuntimeError, ValueError):
+            pass
+    return dict(_legacy_output_catalog.get(key, {}))
 
 
 def _provider_for_model(model: str | None) -> str:
@@ -94,7 +119,9 @@ def list_models(
         local_item["enabled"] = name not in disabled_ollama
         if include_disabled or local_item["enabled"]:
             models.append(local_item)
-    disabled_api = set(disabled_models("api"))
+    disabled_api = set(disabled_models("api")) | set(configured_non_text_outputs(
+        inspect_local=discover_local, refresh=refresh_local,
+    ))
     for item in api_client.list_models():
         raw_name = str(item.get("name", ""))
         name = raw_name[len(API_PREFIX):] if raw_name.startswith(API_PREFIX) else raw_name

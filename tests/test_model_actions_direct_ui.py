@@ -82,6 +82,82 @@ def test_batch_model_test_buttons_request_immediately_without_confirmation(kind,
 ''')
 
 
+@pytest.mark.parametrize("kind", ["basic", "adult"])
+def test_batch_stop_interrupts_only_the_active_model_and_preserves_prior_status(kind):
+    run_ui(r'''
+(async () => {
+    const kind = "__KIND__";
+    Object.assign(context, {AbortController, setTimeout, clearTimeout, crypto:require("node:crypto").webcrypto});
+    const store = kind === "adult" ? context.state.modelNsfwAvailability : context.state.modelAvailability;
+    const catalog = context.state.modelCatalog.api;
+    const waiting = {id: "api:third", enabled: true};
+    catalog.push(waiting);
+    store["api:model-b"] = {status:"available", tested_at:"original"};
+    store["api:third"] = {status:"untested"};
+    let signal;
+    context.API.post = async (path,payload,options) => {
+        requests.push({path,payload});
+        if (path.endsWith("/cancel")) return {cancelled:true};
+        if (payload.model === "api:model-a") return {test_status:{status:"available",tested_at:"updated"}};
+        signal = options.signal;
+        return new Promise((resolve,reject) => signal.addEventListener("abort",()=>reject(new Error("abort"))));
+    };
+    const running = context.testEnabledModels(kind);
+    await settle();
+    assert.equal(requests.length,2);
+    assert.notEqual(requests[0].payload.operation_id, requests[1].payload.operation_id);
+    assert.match(requests[1].payload.operation_id,/^[a-f0-9]{32}$/);
+    assert.equal(context.modelTestStage(catalog[1],kind),"testing");
+    assert.equal(context.modelTestStage(waiting,kind),"queued");
+    assert.match(nodes["model-activity-label"].textContent,/2 \/ 3/);
+    assert.equal(nodes["btn-stop-model-tests"].disabled,false);
+    await Promise.all([context.stopModelOperation(),context.stopModelOperation()]);
+    await running;
+    assert.equal(requests.length,3);
+    assert.equal(requests[2].path, "/settings/operations/"+requests[1].payload.operation_id+"/cancel");
+    assert.equal(signal.aborted,true);
+    assert.equal(store["api:model-a"].tested_at,"updated");
+    assert.equal(store["api:model-b"].tested_at,"original");
+    assert.equal(store["api:third"].status,"untested");
+    assert.equal(context.state.settingsBusy,"");
+    assert.match(nodes["model-activity-label"].textContent,/已停止/);
+    assert.equal(nodes["model-activity-spinner"].hidden,true);
+    assert.equal(context.modelTestsAreBlocked(),false);
+})().catch(error=>{console.error(error);process.exitCode=1;});
+'''.replace("__KIND__", kind))
+
+
+def test_retest_only_matching_failures_and_local_outage_does_not_mark_untested_rows():
+    run_ui(r'''
+(async () => {
+    const catalog = context.state.modelCatalog.api;
+    catalog.forEach(item => item.name = item.id.slice(4));
+    catalog.push({id:"api:video",name:"video",nonText:true,outputs:["video"],enabled:false});
+    const store = context.state.modelAvailability;
+    store["api:model-a"] = {status:"unavailable", reason_label:"额度用尽", http_status:429};
+    store["api:model-b"] = {status:"unavailable", reason_label:"上游 404", http_status:404};
+    store["api:disabled"] = {status:"unavailable", reason_label:"上游 404"};
+    store["api:video"] = {status:"unavailable", reason_label:"上游 404"};
+    nodes["settings-model-filter"].value="failed";
+    nodes["settings-model-search"].value="４０４";
+    nodes["btn-retest-failed"].listeners.click();
+    await settle();
+    assert.equal(requests.length,1);
+    assert.equal(requests[0].payload.model,"api:model-b");
+    assert.equal(store["api:model-b"].status,"available");
+    assert.equal(store["api:model-a"].status,"unavailable");
+    let offlineCalls=0;
+    context.API.post = async()=>{offlineCalls++;throw Object.assign(new Error("offline"),{localServiceUnavailable:true});};
+    await context.testEnabledModels("basic");
+    assert.equal(offlineCalls,1);
+    assert.equal(store["api:model-b"].status,"available");
+    assert.equal(store["api:model-a"].reason_label,"额度用尽");
+    assert.match(nodes["model-activity-label"].textContent,/已停止/);
+    assert.equal(context.state.settingsBusy,"");
+})().catch(error=>{console.error(error);process.exitCode=1;});
+''')
+
+
 def test_benchmark_button_starts_directly_and_keeps_requested_depth_and_enabled_models():
     run_ui(r'''
 (async () => {

@@ -6,6 +6,7 @@ from fastapi import APIRouter, HTTPException
 
 from app.schemas import PreflightRequest, TranslateRequest
 from app.services.files import require_mtool_json_file
+from app.services.model_operations import check_cancelled, foreground_operation
 from app.services.models import available_models, system_prompts, translate_text
 from app.services.runtime_profiles import public_runtime_configuration, resolve_execution_profile
 from translation import checkpoint
@@ -16,9 +17,15 @@ router = APIRouter()
 
 
 @router.get("/api/models")
-def get_models(discover_local: bool = False, refresh: bool = False):
+def get_models(discover_local: bool = False, refresh: bool = False, operation_id: str | None = None):
+    with foreground_operation(operation_id):
+        return _get_models(discover_local, refresh)
+
+
+def _get_models(discover_local: bool, refresh: bool):
     try:
         models = available_models(discover_local=True, refresh_local=refresh) if discover_local or refresh else available_models()
+        check_cancelled()
         runtime = public_runtime_configuration(models)
         from translation.models.ollama_client import model_catalog_snapshot
         local = model_catalog_snapshot()
@@ -41,7 +48,10 @@ def get_models(discover_local: bool = False, refresh: bool = False):
                 else runtime["providers"]["ollama"]["health"]
             )
             enriched.append(model)
-        return {"models": enriched, "runtime": runtime, "discovery": {"ollama": local}}
+        from translation.models.router import configured_non_text_outputs
+        return {"models": enriched, "runtime": runtime, "discovery": {
+            "ollama": local, "non_text_outputs": configured_non_text_outputs(),
+        }}
     except ConnectionError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     except Exception as exc:

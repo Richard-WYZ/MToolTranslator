@@ -6,7 +6,7 @@ import sys
 from copy import deepcopy
 from pathlib import Path
 
-from translation.endpoint_types import normalize_endpoint_types
+from translation.endpoint_types import normalize_endpoint_types, normalize_output_map
 
 
 FALLBACK_CONFIG = {
@@ -369,6 +369,11 @@ def _apply_dotenv(
                 for model, values in endpoints.items()
                 if (normalized := normalize_endpoint_types(values))
             }
+    if env.get("THIRD_PARTY_API_NON_TEXT_OUTPUTS"):
+        try:
+            api_config["non_text_outputs"] = normalize_output_map(json.loads(env["THIRD_PARTY_API_NON_TEXT_OUTPUTS"]))
+        except (TypeError, ValueError):
+            pass
     if env.get("OLLAMA_MANUAL_MODELS"):
         target_config["ollama_manual_models"] = _split_models(env["OLLAMA_MANUAL_MODELS"])
     if env.get("OLLAMA_DISABLED_MODELS"):

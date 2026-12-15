@@ -454,6 +454,7 @@ function initReviewWorkspace() {
     });
     el("editor-target").addEventListener("input", scheduleReviewDraft);
     el("btn-ai-sensitive-test").addEventListener("click", testAIReviewSensitiveModel);
+    el("btn-stop-ai-test").addEventListener("click", function () { stopModelOperation(); });
     el("editor-target").addEventListener("blur", function (event) {
         if (reviewActionIsBusy() || ["btn-review-accept", "btn-review-draft", "btn-review-preserve"].includes(event.relatedTarget?.id)) return;
         flushReviewDraft();
@@ -512,11 +513,11 @@ function setReviewActionBusy(kind, buttonId) {
         export: "正在导出当前结果…",
     };
     workspace.setAttribute("aria-busy", kind ? "true" : "false");
-    overlay.hidden = !kind;
+    overlay.hidden = !kind || kind === "ai_test";
     if (kind) el("review-busy-label").textContent = labels[kind] || "正在处理复核操作…";
     el("editor-target").readOnly = Boolean(kind || aiReviewIsActive());
     all("button, input, select", workspace).forEach(function (node) {
-        if (node.closest("#review-busy-overlay")) return;
+        if (node.closest("#review-busy-overlay") || node.id === "btn-stop-ai-test") return;
         if (kind) {
             if (!node.hasAttribute("data-review-busy-disabled")) node.dataset.reviewBusyDisabled = node.disabled ? "1" : "0";
             node.disabled = true;

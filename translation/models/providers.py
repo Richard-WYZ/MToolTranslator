@@ -7,6 +7,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from translation.models.protocols import KNOWN_ENDPOINT_SUFFIXES, normalize_endpoint_types
+from translation.endpoint_types import normalize_output_map
 
 
 PROVIDER_PRESETS = (
@@ -133,6 +134,10 @@ def saved_api_profiles(values: dict[str, str]) -> tuple[list[dict[str, Any]], st
         for model, declared in endpoints.items()
         if (normalized := normalize_endpoint_types(declared))
     } if isinstance(endpoints, dict) else {}
+    try:
+        non_text = normalize_output_map(json.loads(values.get("THIRD_PARTY_API_NON_TEXT_OUTPUTS") or "{}"))
+    except ValueError:
+        non_text = {}
     profile = {
         "id": "legacy", "name": provider_preset(preset).get("name", "原有 API 配置"),
         "preset": preset, "style": style,
@@ -143,6 +148,7 @@ def saved_api_profiles(values: dict[str, str]) -> tuple[list[dict[str, Any]], st
         "model_protocols": protocols if isinstance(protocols, dict) else {},
         "protocol_mode": values.get("THIRD_PARTY_API_PROTOCOL_MODE") or "auto",
         "model_endpoints": endpoints,
+        "non_text_outputs": non_text,
         "default_model": values.get("DEFAULT_MODEL", ""),
         "disable_thinking": values.get("THIRD_PARTY_API_DISABLE_THINKING", "true").lower() not in {"false", "0", "no", "off"},
     }
@@ -161,6 +167,7 @@ def profile_env_values(profile: dict[str, Any]) -> dict[str, str]:
         "THIRD_PARTY_API_MODEL_PROTOCOLS": json.dumps(profile.get("model_protocols") or {}, ensure_ascii=True, separators=(",", ":")),
         "THIRD_PARTY_API_PROTOCOL_MODE": str(profile.get("protocol_mode") or "auto"),
         "THIRD_PARTY_API_MODEL_ENDPOINTS": json.dumps(profile.get("model_endpoints") or {}, ensure_ascii=True, separators=(",", ":")),
+        "THIRD_PARTY_API_NON_TEXT_OUTPUTS": json.dumps(profile.get("non_text_outputs") or {}, ensure_ascii=True, separators=(",", ":")),
         "THIRD_PARTY_API_DISABLE_THINKING": "true" if profile.get("disable_thinking", True) else "false",
         # Explicitly retire legacy aliases, which otherwise override the new profile.
         "OPENCODE_GO": "false", "OPENCODE_GO_BASE_URL": "", "OPENCODE_GO_API_KEY": "", "OPENCODE_GO_MODELS": "",

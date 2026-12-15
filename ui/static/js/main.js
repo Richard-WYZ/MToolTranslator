@@ -1,21 +1,24 @@
 "use strict";
 
 function bindEvents() {
+    window.addEventListener("pagehide", function () { stopModelOperationOnExit(); });
     window.addEventListener("hashchange", function () {
         var page = location.hash.slice(1) || "translate";
         if (page !== state.page) showPage(page);
     });
     all("[data-nav]").forEach(function (node) { node.addEventListener("click", function () { navigate(node.dataset.nav); }); });
     el("btn-refresh-all").addEventListener("click", function () {
+        if (state.page === "settings" && (state.settingsBusy || benchmarkIsActive())) return;
         if (state.page === "settings" && state.settingsDirty) { toast("仍有未保存的修改"); return; }
-        if (state.page === "translate") loadModels(true);
+        if (state.page === "translate") refreshTranslationModels();
         else if (state.page === "review") loadReview();
         else if (state.page === "glossary") loadGlossary();
         else if (state.page === "history") loadHistory();
         else if (state.page === "settings") loadSettings(true);
         else loadModels(true);
     });
-    el("btn-refresh-models").addEventListener("click", function () { loadModels(true); });
+    el("btn-refresh-models").addEventListener("click", function () { refreshTranslationModels(); });
+    el("btn-stop-refresh").addEventListener("click", function () { stopModelOperation(); });
     bindSettingsEvents();
     bindConnectionEvents();
 

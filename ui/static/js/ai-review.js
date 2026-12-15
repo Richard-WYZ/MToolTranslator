@@ -229,6 +229,7 @@ function renderAIReviewProgress(task) {
     ].join("");
     var active = aiReviewIsActive(), busy = reviewActionIsBusy(), locked = active || busy;
     var run = el("review-run"), action = local ? "本机修复" : task.quick_retry ? "重试" : "AI 检查";
+    el("review-run-spinner").hidden = !active;
     run.hidden = task.status === "idle";
     var unresolved = Number(counts.unresolved || 0) + Number(counts.conflict || 0);
     el("review-run-note").textContent = task.rolled_back ? "已撤销本次" + action : task.status === "completed"
@@ -297,23 +298,37 @@ async function rollbackAIReview() {
 }
 
 async function testAIReviewSensitiveModel() {
-    if (aiReviewIsActive() || reviewActionIsBusy()) return;
+    if (aiReviewIsActive() || reviewActionIsBusy() || modelTestsAreBlocked()) return;
     if (!await flushReviewDraft()) return;
     var model = el("ai-sensitive-model").value;
     if (!model || model === "auto") {
         el("ai-sensitive-test-note").textContent = "请先选择要测试的具体模型。";
         return;
     }
+    var operation = newModelOperation("review");
+    if (!operation) return;
     setReviewActionBusy("ai_test", "btn-ai-sensitive-test");
-    el("ai-sensitive-test-note").textContent = "正在测试，可能产生少量模型用量…";
+    var stop = el("btn-stop-ai-test"), note = el("ai-sensitive-test-note");
+    el("btn-ai-sensitive-test").hidden = true;
+    el("ai-test-spinner").hidden = false;
+    stop.hidden = false;
+    stop.disabled = false;
+    note.textContent = "正在测试 " + modelLabel(model) + "…";
     try {
-        var result = await API.post("/settings/connection-test", {
-            provider: model.startsWith("ollama:") ? "ollama" : "api", model: model, test_kind: "adult", protocol: "auto",
-        });
-        el("ai-sensitive-test-note").textContent = result.nsfw_supported
-            ? "本次成人内容测试通过；实际文本仍可能受提供商限制。"
-            : "本次成人内容测试未通过，可选择其他模型。";
+        var result = await requestModelTest(model, "adult", operation);
+        if (!result) { note.textContent = "已停止测试，保留原有结果"; return; }
+        if (result.test_status) saveModelTestResult(model, "adult", result.test_status);
+        note.textContent = result.nsfw_supported ? "本次成人内容测试通过"
+            : result.test_status?.reason_detail || "本次成人内容测试未通过，可选择其他模型。";
     } catch (error) {
-        el("ai-sensitive-test-note").textContent = "测试失败：" + error.message;
-    } finally { setReviewActionBusy(); }
+        if (error.testStatus) saveModelTestResult(model, "adult", error.testStatus);
+        note.textContent = error.message;
+    } finally {
+        finishModelOperation(operation);
+        el("btn-ai-sensitive-test").hidden = false;
+        el("ai-test-spinner").hidden = true;
+        stop.hidden = true;
+        setReviewActionBusy();
+        if (state.settings) { renderSettingsModelPicker(); updateSettingsControls(); }
+    }
 }

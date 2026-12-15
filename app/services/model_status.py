@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from common.config_paths import runtime_model_status_path
+from app.services.model_diagnostics import diagnose_test, public_error_field
 from translation.config import ollama_host, third_party_api_config
 
 
@@ -23,6 +24,8 @@ _PUBLIC_DIAGNOSTIC_KEYS = (
     "protocol_attempts",
     "http_status",
     "provider_error_type",
+    "provider_error_code",
+    "reason_code",
     "error_summary",
     "latency_ms",
 )
@@ -117,8 +120,18 @@ def _public_record(
         result["thinking_mode"] = thinking_mode
     for key in _PUBLIC_DIAGNOSTIC_KEYS:
         value = record.get(key)
+        if key in {"error_summary", "reason_code"}:
+            # Older files contain complete provider errors including URLs. Work
+            # on the private copy and expose only the classified explanation.
+            continue
+        if key in {"provider_error_type", "provider_error_code"}:
+            value = public_error_field(value)
         if value not in (None, ""):
             result[key] = value
+    diagnostic = diagnose_test(record)
+    if diagnostic:
+        result.update(diagnostic)
+        result["error_summary"] = diagnostic["reason_detail"]
     return result
 
 
@@ -275,7 +288,7 @@ def record_model_test(
         value = (details or {}).get(key)
         if value in (None, ""):
             continue
-        if key in {"error_summary", "provider_error_type", "protocol"}:
+        if key in {"error_summary", "provider_error_type", "provider_error_code", "protocol", "reason_code"}:
             value = str(value).strip()[:500]
         elif key == "protocol_attempts":
             if not isinstance(value, (list, tuple)):
@@ -293,6 +306,14 @@ def record_model_test(
             except (TypeError, ValueError):
                 continue
         record[key] = value
+    diagnosis = diagnose_test(record)
+    if diagnosis:
+        record.update(reason_code=diagnosis["reason_code"], error_summary=diagnosis["reason_detail"])
+    else:
+        record.pop("error_summary", None)
+    for key in ("provider_error_type", "provider_error_code"):
+        if key in record:
+            record[key] = public_error_field(record[key])
     with _LOCK:
         payload = _read_store()
         tests = _context_tests(payload, model_id, create=True)

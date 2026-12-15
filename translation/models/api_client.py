@@ -11,7 +11,9 @@ import requests
 
 from translation.config import third_party_api_config
 import translation.usage as token_usage
-from translation.models.transport import ModelConfigurationError, connection_scope, request as transport_request
+from translation.models.transport import (
+    ModelConfigurationError, check_cancelled, connection_scope, operation_commit, request as transport_request,
+)
 from translation.models.providers import allow_keyless_api, normalize_api_base_url, provider_preset
 from translation.models import protocols as protocol_selection
 
@@ -87,6 +89,8 @@ class APIRequestError(requests.HTTPError):
             "monthly usage limit",
             "quota exceeded",
             "insufficient_quota",
+            "no credits remaining",
+            "credit_balance_exhausted",
         ))
         self.retryable = (
             self.status_code >= 500 or self.status_code in {408, 409, 425, 429}
@@ -360,6 +364,8 @@ def list_models() -> list[dict[str, Any]]:
 
 def discover_models(timeout: int = 30, *, config: dict[str, Any] | None = None) -> list[dict[str, Any]]:
     """Read the model catalog without inference, profile mutation or credential inheritance."""
+    from translation.endpoint_types import non_text_outputs
+
     if config is None:
         cfg = _api_config()
         base_url, style = _base_url(cfg), _api_style(cfg)
@@ -411,6 +417,9 @@ def discover_models(timeout: int = 30, *, config: dict[str, Any] | None = None) 
             endpoints = protocol_selection.catalog_endpoint_types(item)
             if endpoints:
                 model_info["supported_endpoint_types"] = endpoints
+            outputs = non_text_outputs(item)
+            if outputs:
+                model_info["non_text_outputs"] = outputs
             models.append(model_info)
     if not models:
         raise RuntimeError("Provider returned an empty model catalog")
@@ -730,6 +739,7 @@ def translate_once(
         attempted_protocols.append(protocol)
         advance_protocol = False
         for thinking_mode in modes:
+            check_cancelled()
             try:
                 output = _translate_with_protocol(
                     protocol, cfg, base_url, key, model, text,
@@ -737,12 +747,14 @@ def translate_once(
                     timeout=timeout, options=options, response_format=response_format,
                     thinking_mode=thinking_mode,
                 )
-                if automatic_selection:
-                    _persist_model_protocol(model, protocol)
-                if is_opencode_go and thinking_mode == "low" and stored_mode != "low":
-                    _persist_thinking_mode(model, "low")
+                with operation_commit():
+                    if automatic_selection:
+                        _persist_model_protocol(model, protocol)
+                    if is_opencode_go and thinking_mode == "low" and stored_mode != "low":
+                        _persist_thinking_mode(model, "low")
                 return output
             except Exception as exc:
+                check_cancelled()
                 last_error = exc
                 # Legacy thinking-mode discovery is unrelated to auth,
                 # quota, congestion or transport failures. The scheduler

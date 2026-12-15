@@ -13,6 +13,7 @@ function showConnectionMessage(text, kind, retryPreset) {
     el("btn-use-connection").hidden = kind !== "success";
     el("login-link").hidden = !pendingProviderLogin;
     el("btn-cancel-login").hidden = !pendingProviderLogin;
+    el("quick-connect-spinner").hidden = !text || Boolean(kind) || !["connecting", "authorizing"].includes(state.settingsBusy);
 }
 
 function syncConnectionControls(blocked) {
@@ -107,6 +108,8 @@ async function applyConnection(result) {
     state.review.retryModel = "";
     state.modelBenchmark = null;
     el("settings-model-search").value = "";
+    el("settings-model-filter").value = "all";
+    el("model-activity").hidden = true;
     el("settings-model-manual").value = "";
     loadPersistedModelStatuses();
     await loadModels(false, {discoverLocal: settings.provider === "ollama", refresh: true});
@@ -123,15 +126,25 @@ async function applyConnection(result) {
 
 async function connectQuickly(payload, manual) {
     if (!await prepareConnection()) return;
+    var operation = newModelOperation("quick");
+    if (!operation) return;
     if (!manual) closeConnectionSetup();
     setSettingsBusy("connecting");
-    showConnectionMessage("正在读取模型目录…");
+    var stop = el("btn-stop-quick-connect");
+    stop.hidden = Boolean(payload.model);
+    stop.disabled = false;
+    var service = setupPresets().find(function (item) { return item.id === payload.preset; });
+    showConnectionMessage(payload.model ? "正在保存模型…" : "正在连接 " + (service?.name || "") + "，获取模型目录…");
     try {
-        var result = await API.post("/settings/quick-connect", payload);
+        var result = await requestWithStop(operation, "/settings/quick-connect", payload);
+        if (!result) { showConnectionMessage("已停止连接，当前配置已保留", "stopped"); return; }
+        stop.hidden = true;
         await applyConnection(result);
     } catch (error) {
         showConnectionMessage(error.message, "error", manual ? "" : payload.preset);
     } finally {
+        stop.hidden = true;
+        finishModelOperation(operation);
         setSettingsBusy("");
     }
 }
@@ -150,7 +163,7 @@ async function cancelProviderLogin() {
     releaseLogin();
     try {
         await API.post("/settings/login/cancel", {login_id: login.id});
-        showConnectionMessage("已取消登录，当前连接已保留");
+        showConnectionMessage("已取消登录，当前连接已保留", "stopped");
     } catch (error) { showConnectionMessage(error.message, "error"); }
     finally { setSettingsBusy(""); }
 }
@@ -206,6 +219,7 @@ async function loginOpenRouter() {
 }
 
 function bindConnectionEvents() {
+    el("btn-stop-quick-connect").addEventListener("click", stopModelOperation);
     // Keep the active profile usable while the user tries a different host.
     // A pasted address must never carry the old connection's saved key.
     el("settings-base-url").addEventListener("change", function () {
@@ -224,7 +238,7 @@ function bindConnectionEvents() {
         openConnectionSetup(matched ? matched.id : protocol);
         el("setup-url").value = proposed;
         updateSetupFields(false);
-        showConnectionMessage("服务主机已变化，请在这里添加新连接。原配置和密钥已保留。");
+        showConnectionMessage("服务主机已变化，请在这里添加新连接。原配置和密钥已保留。", "warning");
         el("setup-url").focus();
     });
     all("[data-connect]").forEach(function (node) {

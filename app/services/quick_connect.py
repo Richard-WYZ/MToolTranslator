@@ -11,6 +11,7 @@ from fastapi import HTTPException
 
 from app.schemas import SettingsUpdateRequest
 from app.services import settings
+from app.services.model_operations import check_cancelled, operation_commit
 from translation.models import api_client, ollama_client
 from translation.models.providers import allow_keyless_api, provider_preset
 
@@ -37,6 +38,13 @@ def _catalog(raw: list[Any], provider: str) -> dict[str, list[str]]:
             continue
         catalog[name] = list(data.get("supported_endpoint_types") or [])
     return catalog
+
+
+def _non_text_models(raw: list[Any], provider: str) -> dict[str, list[str]]:
+    return {
+        str(item.get("name") or item.get("id")).strip().removeprefix(provider + ":"): item["non_text_outputs"]
+        for item in raw if isinstance(item, dict) and item.get("non_text_outputs")
+    }
 
 
 def _discovery_hint(preset: str, error: Exception | None) -> str:
@@ -105,6 +113,7 @@ def connect(
     if "," in explicit or len(explicit) > 512:
         raise HTTPException(400, "请填写一个完整的模型 ID")
     warning = ""
+    non_text = dict(prior.get("non_text_outputs") or {})
     if explicit:
         catalog = _catalog(prior.get("models", []), provider)
         catalog.setdefault(explicit, [])
@@ -119,7 +128,12 @@ def connect(
             catalog = _catalog(raw, provider)
             if not catalog:
                 raise ValueError("empty catalog")
+            # Explicitly advertised metadata supersedes a previous result. Only
+            # manually retained names absent from this response keep old hints.
+            non_text = {name: outputs for name, outputs in non_text.items() if name not in catalog}
+            non_text.update(_non_text_models(raw, provider))
         except Exception as exc:
+            check_cancelled()
             if not from_login:
                 raise HTTPException(502, _discovery_hint(preset, exc)) from exc
             # The authorization key is single use. Keep it at its fixed issuer
@@ -127,9 +141,12 @@ def connect(
             catalog = _catalog(prior.get("models", []), provider)
             warning = "已保存 OpenRouter 授权，请刷新目录或手动填写模型 ID"
 
+    if catalog and all(name in non_text for name in catalog):
+        raise HTTPException(400, "服务仅提供非文本输出模型，请加载对话模型或手动填写模型 ID")
     for saved in prior.get("models", []):
         catalog.setdefault(saved, [])
-    with settings._SETTINGS_LOCK:
+    non_text = {name: outputs for name, outputs in non_text.items() if name in catalog}
+    with settings._SETTINGS_LOCK, operation_commit(terminal=True):
         settings._require_profile_change_allowed(tasks)
         if settings._file_values(path) != values:
             raise HTTPException(409, "连接期间设置已变化，请重新连接")
@@ -140,7 +157,10 @@ def connect(
         if catalog and not enabled:
             raise HTTPException(400, "目录中的模型已全部停用，请在模型管理中启用一个模型")
         previous = settings.default_model() if local else prior.get("default_model", "")
-        chosen = explicit or _suggest(enabled, str(previous).removeprefix(provider + ":"))
+        if explicit and explicit in non_text:
+            raise HTTPException(400, "该模型仅支持非文本输出，请改用对话模型")
+        choices = [name for name in enabled if name not in non_text]
+        chosen = explicit or _suggest(choices, str(previous).removeprefix(provider + ":"))
         if not chosen and not from_login:
             raise HTTPException(400, "没有发现可用的对话模型，请加载语言模型或手动填写模型 ID")
         if not chosen:
@@ -165,6 +185,7 @@ def connect(
                 api_profile_name=prior.get("name") or spec["name"], api_preset=preset,
                 api_style=spec["style"], api_base_url=url, default_model=default,
                 api_models=list(catalog), disabled_api_models=sorted(disabled),
+                api_non_text_outputs=non_text,
                 api_key_action="replace" if api_key else "keep", api_key=api_key,
                 api_model_endpoints={k: v or endpoints.get(k, []) for k, v in catalog.items()},
                 disable_thinking=prior.get("disable_thinking", spec.get("disable_thinking", True)),

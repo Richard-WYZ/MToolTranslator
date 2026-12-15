@@ -214,6 +214,8 @@ def resolve_execution_profile(
 
 
 def _require_enabled_model(model: str) -> None:
+    from translation.models.router import configured_non_text_outputs
+
     canonical = canonical_model_id(model)
     if not canonical.startswith(("api:", "ollama:")):
         return
@@ -221,6 +223,8 @@ def _require_enabled_model(model: str) -> None:
     if not name:
         raise HTTPException(status_code=409, detail="Choose an enabled model in settings before starting translation")
     api = third_party_api_config() if provider == "api" else {}
+    if provider == "api" and name in configured_non_text_outputs():
+        raise HTTPException(409, "该模型仅提供非文本输出，请选择对话模型")
     if api and (api.get("preset") == "opendesign_go" or str(api.get("profile_id") or "legacy") != "legacy"):
         if name not in {str(item).removeprefix("api:") for item in api.get("models") or []}:
             raise HTTPException(status_code=409, detail=f"Model is not in the active provider catalog: {canonical}")

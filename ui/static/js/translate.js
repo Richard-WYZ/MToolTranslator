@@ -230,6 +230,7 @@ function renderPreflight() {
 }
 
 async function startTranslation() {
+    if (state.settingsBusy || (typeof benchmarkIsActive === "function" && benchmarkIsActive())) return;
     if (!state.filePath || state.startPreparing || state.reviewOnly || state.inspectingFile || ["starting", "running", "paused", "stopping", "finalizing"].includes(state.taskStatus) || aiReviewIsActive()) return;
     state.startPreparing = true;
     updateTaskStatus("starting");
@@ -441,7 +442,8 @@ function updateActionStates(progress) {
     el("profile-panel").hidden = Boolean(state.reviewOnly);
     el("preflight-panel").hidden = !state.filePath || state.reviewOnly;
     el("task-progress").hidden = !active && !terminal;
-    el("btn-start").disabled = active || !state.filePath || reviewing || !modelReady || Boolean(state.exportBusy);
+    var modelBusy = state.settingsBusy || (typeof benchmarkIsActive === "function" && benchmarkIsActive());
+    el("btn-start").disabled = active || !state.filePath || reviewing || !modelReady || Boolean(state.exportBusy || modelBusy);
     el("btn-start").hidden = Boolean(state.reviewOnly || active && !state.startPreparing);
     el("btn-start").textContent = state.startPreparing ? "正在准备…" : status === "completed" || state.reopenedComplete ? "重新检查并续译"
         : status === "cancelled" || status === "error" || state.reopenedPartial ? "从断点继续" : canInspect ? "重新翻译全文" : "开始翻译";

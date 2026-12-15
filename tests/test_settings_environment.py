@@ -271,6 +271,8 @@ def test_model_discovery_falls_back_without_inference(monkeypatch):
 
     assert result["ok"] is False
     assert result["source"] == "configured_fallback"
+    assert "已保留原目录" in result["warning"]
+    assert "catalog unavailable" not in result["warning"]
     assert result["models"][0]["id"] == "api:fallback-a"
     assert result["inference_usage"] is False
 
@@ -502,7 +504,9 @@ def test_model_status_persists_protocol_and_public_diagnostics(monkeypatch, tmp_
     assert saved["http_status"] == 401
     public = model_status.public_model_statuses()["api:gpt-5.6-luna"]["basic"]
     assert public["provider_error_type"] == "authentication_error"
-    assert public["error_summary"] == "invalid key"
+    assert public["reason_code"] == "authentication"
+    assert public["error_summary"] == public["reason_detail"]
+    assert "密钥" in public["reason_detail"] and "invalid key" not in str(public)
     assert public["latency_ms"] == 321
 
 
