@@ -9,11 +9,13 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field, SecretStr
 
 from app.services import quick_connect, settings
+from app.services.model_operations import ID_PATTERN, foreground_operation
 from app.services.provider_login import ProviderLogin
 from translation.models.providers import is_loopback_http_url
 
 
 class QuickConnection(BaseModel):
+    operation_id: str | None = Field(default=None, pattern=ID_PATTERN)
     preset: str = Field(max_length=64)
     base_url: str = Field(default="", max_length=2048)
     model: str = Field(default="", max_length=520)
@@ -50,9 +52,10 @@ def create_router(
     @router.post("/quick-connect")
     def quick(req: QuickConnection):
         check_idle()
-        return quick_connect.connect(
-            req.preset, tasks(), base_url=req.base_url, model=req.model, api_key=req.api_key.get_secret_value(),
-        )
+        with foreground_operation(req.operation_id):
+            return quick_connect.connect(
+                req.preset, tasks(), base_url=req.base_url, model=req.model, api_key=req.api_key.get_secret_value(),
+            )
 
     @router.post("/login/start")
     def start():

@@ -73,6 +73,7 @@ Object.assign(context, {
         },
     },
 });
+vm.runInContext(fs.readFileSync("ui/static/js/model-testing.js", "utf8"), context);
 vm.runInContext(fs.readFileSync("ui/static/js/settings.js", "utf8"), context);
 vm.runInContext(fs.readFileSync("ui/static/js/settings-autosave.js", "utf8"), context);
 (async () => {

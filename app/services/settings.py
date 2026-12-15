@@ -14,8 +14,12 @@ from urllib.parse import urlparse
 from fastapi import HTTPException
 
 from app.services.model_status import public_model_statuses, record_model_test
+from app.services.model_diagnostics import analyze_error
+from app.services.model_operations import check_cancelled, operation_commit
 from common.config_paths import runtime_env_path
 from translation import settings as translation_settings
+from translation.endpoint_types import normalize_output_map
+from translation.models.router import configured_non_text_outputs
 from translation.models.providers import (
     PROVIDER_PRESETS, allow_keyless_api, normalize_api_base_url,
     profile_env_values, provider_preset, saved_api_profiles,
@@ -44,6 +48,7 @@ EDITABLE_ENV_KEYS = (
     "THIRD_PARTY_API_MODEL_PROTOCOLS",
     "THIRD_PARTY_API_PROTOCOL_MODE",
     "THIRD_PARTY_API_MODEL_ENDPOINTS",
+    "THIRD_PARTY_API_NON_TEXT_OUTPUTS",
     "THIRD_PARTY_API_DISABLE_THINKING",
     "OLLAMA_HOST",
     "OLLAMA_DISABLED_MODELS",
@@ -132,6 +137,7 @@ def public_settings() -> dict[str, Any]:
             "model_protocols": dict(api.get("model_protocols") or {}),
             "protocol_mode": str(api.get("protocol_mode") or "auto"),
             "model_endpoints": dict(api.get("model_endpoints") or {}),
+            "non_text_outputs": configured_non_text_outputs(),
             "catalog_source": catalog_source,
             "key_optional": allow_keyless_api(str(api.get("preset") or ""), str(api.get("base_url") or "")),
             "api_key_configured": bool(
@@ -367,6 +373,12 @@ def save_settings(payload: Any, tasks: MutableMapping[str, Any]) -> dict[str, An
             normalized_endpoints = normalize_endpoint_types(endpoints)
             if endpoint_model and normalized_endpoints:
                 model_endpoints[endpoint_model] = list(normalized_endpoints)
+    non_text = getattr(payload, "api_non_text_outputs", None)
+    if non_text is None:
+        non_text = previous_profile.get("non_text_outputs")
+    non_text = {name: types for name, types in normalize_output_map(non_text).items() if name in model_values}
+    if provider == "api" and clean_default in non_text:
+        raise HTTPException(400, "此模型仅提供非文本输出，请选择对话模型")
     secret_action = _validate_value("api_key_action", payload.api_key_action).lower()
     if secret_action not in {"keep", "replace", "clear"}:
         raise HTTPException(status_code=400, detail="api_key_action must be keep, replace, or clear")
@@ -415,6 +427,7 @@ def save_settings(payload: Any, tasks: MutableMapping[str, Any]) -> dict[str, An
         "preset": preset, "style": style, "base_url": base_url, "api_key": secret,
         "models": model_values, "disabled_models": disabled_api, "model_protocols": model_protocols,
         "protocol_mode": protocol_mode, "model_endpoints": model_endpoints,
+        "non_text_outputs": non_text,
         "default_model": default if provider == "api" else previous_profile.get("default_model", ""),
         "disable_thinking": bool(payload.disable_thinking),
     }
@@ -440,7 +453,7 @@ def activate_api_profile(profile_id: str, tasks: MutableMapping[str, Any]) -> di
     if profile is None:
         raise HTTPException(status_code=404, detail="API provider profile not found")
     models = profile.get("models") or []
-    disabled = set(profile.get("disabled_models") or [])
+    disabled = set(profile.get("disabled_models") or []) | set(profile.get("non_text_outputs") or {})
     default = str(profile.get("default_model") or "")
     if not default.startswith("api:") or default.removeprefix("api:") not in models or default.removeprefix("api:") in disabled:
         default = next(("api:" + name for name in models if name not in disabled), "api:")
@@ -509,23 +522,20 @@ def discover_provider_models(
 
             raw_models = ollama_client.list_models(refresh=True)
     except Exception as exc:
+        check_cancelled()
+        reason = analyze_error(exc)["reason_detail"]
         if selected != "api":
-            raise HTTPException(
-                status_code=502,
-                detail=f"Model discovery failed: {exc}",
-            ) from exc
+            raise HTTPException(status_code=502, detail=f"模型目录读取失败。{reason}") from exc
         from translation.models import api_client
 
         raw_models = api_client.list_models()
         if not raw_models:
-            raise HTTPException(
-                status_code=502,
-                detail=f"Model discovery failed: {exc}",
-            ) from exc
+            raise HTTPException(status_code=502, detail=f"模型目录读取失败。{reason}") from exc
         ok = False
         source = "configured_fallback"
-        warning = f"Provider discovery failed; retained configured catalog: {exc}"
+        warning = f"已保留原目录。{reason}"
 
+    check_cancelled()
     disabled = set(disabled_models(selected))
     prefix = f"{selected}:"
     models: list[dict[str, Any]] = []
@@ -542,6 +552,7 @@ def discover_provider_models(
             "provider": selected,
             "enabled": name not in disabled,
             "supported_endpoint_types": list(item.get("supported_endpoint_types") or []) if isinstance(item, dict) else [],
+            **({"non_text_outputs": item["non_text_outputs"]} if isinstance(item, dict) and item.get("non_text_outputs") else {}),
         })
     return {
         "ok": ok,
@@ -574,6 +585,8 @@ def test_connection(
     selected_model = _validate_value("model", model or default_model())
     if selected_provider == "api" and not selected_model.startswith("api:"):
         selected_model = f"api:{selected_model}"
+    if selected_provider == "api" and selected_model.removeprefix("api:") in configured_non_text_outputs(inspect_local=True):
+        raise HTTPException(400, "此模型仅提供非文本输出，已跳过测试")
     if selected_provider == "ollama" and not selected_model.startswith("ollama:"):
         selected_model = f"ollama:{selected_model}"
     if test_kind not in {"basic", "adult"}:
@@ -606,6 +619,7 @@ def test_connection(
             )
         )
     started_at = time.perf_counter()
+    check_cancelled()
     try:
         from translation.models import translate_once
 
@@ -624,36 +638,27 @@ def test_connection(
             **call_options,
         )
     except Exception as exc:
+        check_cancelled()
         latency_ms = round((time.perf_counter() - started_at) * 1000)
         protocol_attempts = list(
             getattr(exc, "protocol_attempts", ()) or (protocol,)
         )
         failed_protocol = protocol_attempts[-1] if protocol_attempts else protocol
-        response_body = str(getattr(exc, "response_body", "") or "")
-        provider_error_type = ""
-        if response_body:
-            try:
-                error_payload = json.loads(response_body)
-                raw_error = error_payload.get("error") if isinstance(error_payload, dict) else None
-                if isinstance(raw_error, dict):
-                    provider_error_type = str(raw_error.get("type") or "")
-            except (TypeError, ValueError):
-                pass
+        diagnostic = analyze_error(exc)
         details = {
+            **diagnostic,
             "protocol": failed_protocol,
             "protocol_attempts": protocol_attempts,
-            "http_status": getattr(exc, "status_code", None),
-            "provider_error_type": provider_error_type or type(exc).__name__,
-            "error_summary": str(exc)[:500],
             "latency_ms": latency_ms,
         }
         failed_status = "error" if test_kind == "adult" else "unavailable"
-        record_model_test(selected_model, test_kind, failed_status, details=details)
-        attempted = ", ".join(protocol_attempts)
-        raise HTTPException(
-            status_code=502,
-            detail=f"Connection test failed after protocols [{attempted}]: {exc}",
-        ) from exc
+        with operation_commit(terminal=True):
+            record = record_model_test(selected_model, test_kind, failed_status, details=details)
+        attempted = ", ".join(record.get("protocol_attempts") or [failed_protocol])
+        error = HTTPException(502, f'{diagnostic["reason_label"]}。{diagnostic["reason_detail"]}（{attempted}）')
+        error.test_status = record
+        raise error from exc
+    check_cancelled()
     latency_ms = round((time.perf_counter() - started_at) * 1000)
     if selected_provider == "api":
         if selected_protocol == "auto":
@@ -687,13 +692,14 @@ def test_connection(
         status = "available" if result["nsfw_supported"] else "restricted"
     else:
         status = "available" if result["ok"] else "unavailable"
-    result["test_status"] = record_model_test(
-        selected_model,
-        test_kind,
-        status,
-        thinking_mode=thinking_mode or None,
-        details={"protocol": protocol, "latency_ms": latency_ms},
-    )
+    details = {"protocol": protocol, "latency_ms": latency_ms}
+    if not result["ok"]:
+        status = "error" if test_kind == "adult" else "unavailable"
+        details["reason_code"] = "empty_response"
+    with operation_commit(terminal=True):
+        result["test_status"] = record_model_test(
+            selected_model, test_kind, status, thinking_mode=thinking_mode or None, details=details,
+        )
     return result
 
 

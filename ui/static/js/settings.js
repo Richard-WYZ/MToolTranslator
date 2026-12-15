@@ -24,9 +24,10 @@ function initializeModelCatalog() {
     var ollama = settings.ollama || {};
     var apiDisabled = new Set(api.disabled_models || []);
     var apiEndpoints = api.model_endpoints || {};
+    var unsupported = api.non_text_outputs || {};
     var localDisabled = new Set(ollama.disabled_models || []);
     state.modelCatalog.api = (api.models || []).map(function (name) {
-        return modelCatalogEntry("api", name, !apiDisabled.has(name), "", apiEndpoints[name] || []);
+        return modelCatalogEntry("api", name, !apiDisabled.has(name), "", apiEndpoints[name] || [], unsupported[name]);
     });
     var localNames = ((state.models || []).filter(function (model) {
         return model.provider === "ollama";
@@ -45,13 +46,15 @@ function initializeModelCatalog() {
         ));
     }
 }
-function modelCatalogEntry(provider, name, enabled, protocol, endpoints) {
+function modelCatalogEntry(provider, name, enabled, protocol, endpoints, outputs) {
     var clean = String(name || "").replace(/^(api|ollama):/, "").trim();
     return {
         id: provider + ":" + clean,
         name: clean,
         provider: provider,
-        enabled: enabled !== false,
+        enabled: enabled !== false && !outputs?.length,
+        nonText: Boolean(outputs?.length), outputs: outputs || [],
+        explicitlyDisabled: enabled === false,
         protocol: String(protocol || ""),
         supported_endpoint_types: Array.isArray(endpoints) ? endpoints.slice() : [],
     };
@@ -209,17 +212,64 @@ function currentModelCatalog() {
     return state.modelCatalog[currentSettingsProvider()] || [];
 }
 
-function renderSettingsModelPicker() {
-    var provider = currentSettingsProvider();
-    var query = el("settings-model-search").value.trim().toLowerCase();
-    var catalog = currentModelCatalog();
-    var visible = catalog.filter(function (item) {
-        return !query || item.name.toLowerCase().includes(query);
+function failedModelTest(record) {
+    return !record.stale && ["error", "restricted", "unavailable"].includes(record.status);
+}
+
+function visibleSettingsModels(catalog) {
+    var query = el("settings-model-search").value.trim().normalize("NFKC").toLowerCase();
+    var filter = el("settings-model-filter").value || "all";
+    return catalog.filter(function (item) {
+        var basic = modelTestRecord(state.modelAvailability, item.id);
+        var adult = modelTestRecord(state.modelNsfwAvailability, item.id);
+        if (query) {
+            var fields = [item.name, item.nonText ? "非文本 " + modelOutputLabel(item) : ""];
+            [basic, adult].forEach(function (record) {
+                fields.push(record.reason_label, record.reason_detail, record.provider_error_type,
+                    record.http_status ? "HTTP " + record.http_status : "");
+            });
+            if (!fields.join(" ").normalize("NFKC").toLowerCase().includes(query)) return false;
+        }
+        if (filter === "unsupported") return item.nonText;
+        if (item.nonText) return filter === "all";
+        if (filter === "failed") return failedModelTest(basic);
+        if (filter === "adult") return failedModelTest(adult);
+        if (filter === "available") return !basic.stale && basic.status === "available";
+        if (filter === "untested") return basic.stale || basic.status === "untested";
+        return true;
     });
+}
+
+function renderSettingsModelPicker() {
+    var catalog = currentModelCatalog(), visible = visibleSettingsModels(catalog);
+    var passed = 0, failed = 0, unsupported = 0;
+    catalog.forEach(function (item) {
+        var basic = modelTestRecord(state.modelAvailability, item.id);
+        if (item.nonText) unsupported++;
+        else if (failedModelTest(basic)) failed++;
+        else if (!basic.stale && basic.status === "available") passed++;
+    });
+    var summary = el("model-test-summary");
+    summary.textContent = [
+        passed ? passed + " 可用" : "", failed ? failed + " 未通过" : "",
+        unsupported ? unsupported + " 非文本" : "",
+    ].filter(Boolean).join(" · ");
+    var filter = el("settings-model-filter").value;
+    var retry = el("btn-retest-failed");
+    var eligible = visible.filter(function (item) { return item.enabled && !item.nonText; }).length;
+    retry.hidden = !["failed", "adult"].includes(filter) || !eligible;
+    retry.textContent = (filter === "adult" ? "重测成人项" : "重测失败项") + " (" + eligible + ")";
+    retry.disabled = Boolean(state.settingsBusy || settingsTaskIsActive() || benchmarkIsActive());
     renderModelPickerMetadata();
-    el("settings-model-list").innerHTML = visible.length
-        ? visible.map(renderModelRow).join("")
-        : '<div class="model-empty">点击“连接并获取模型”读取目录；也可以手动添加模型 ID。</div>';
+    var list = el("settings-model-list"), scrollTop = list.scrollTop;
+    list.innerHTML = visible.length ? visible.map(renderModelRow).join("")
+        : '<div class="model-empty">' + (catalog.length ? "没有符合条件的模型" : "连接服务获取模型，或手动填写模型 ID") + '</div>';
+    list.scrollTop = scrollTop;
+}
+
+function modelOutputLabel(item) {
+    var types = {video: "视频", image: "图像", audio: "音频", embedding: "向量", embeddings: "向量", speech: "语音"};
+    return (item.outputs || []).map(function (value) { return types[value] || "非文本"; }).join("、");
 }
 
 function renderModelPickerMetadata() {
@@ -243,48 +293,59 @@ function renderModelPickerMetadata() {
         ? selected : selected && enabled.length ? enabled[0].id : "";
 }
 
+function modelStatusBadge(record, stage, adult) {
+    var prefix = adult ? "NSFW " : "";
+    var labels = {
+        available: "可用", unavailable: "不可用", restricted: "受限", error: "失败", untested: "未测",
+        testing: "测试中", stopping: "停止中", queued: "等待中",
+    };
+    var type = stage || record.status;
+    var stale = !stage && record.stale;
+    var text = prefix + (stale ? "上次" : "") + (labels[type] || "未测");
+    if (!stage && !stale && record.reason_label) text = prefix + record.reason_label;
+    var title = stage ? text : [text, record.reason_detail, record.protocol, record.tested_at].filter(Boolean).join(" · ");
+    var spinner = ["testing", "stopping"].includes(stage) ? '<i class="activity-spinner" aria-hidden="true"></i>' : "";
+    return '<span class="availability-badge ' + (labels[type] ? type : "untested") + (stale ? " stale" : "")
+        + '" title="' + escapeHtml(title) + '">' + spinner + escapeHtml(text) + "</span>";
+}
+
+function rowTestButton(item, stage, adult, disabled) {
+    var control = adult ? "data-test-model-nsfw" : "data-test-model";
+    var label = adult ? "测试 NSFW" : "测试可用性";
+    if (stage === "testing" || stage === "stopping") {
+        return '<button type="button" class="btn btn-danger-ghost btn-sm" data-stop-model-test'
+            + (stage === "stopping" ? " disabled" : "") + '>停止测试</button>';
+    }
+    return '<button type="button" class="btn btn-secondary btn-sm" ' + control + '="' + escapeHtml(item.id)
+        + '" aria-label="' + label + ' ' + escapeHtml(item.name) + '"' + (disabled ? " disabled" : "") + ">" + label + "</button>";
+}
+
 function renderModelRow(item) {
-    var basicRecord = modelTestRecord(state.modelAvailability, item.id);
-    var nsfwRecord = modelTestRecord(state.modelNsfwAvailability, item.id);
-    var availability = basicRecord.status;
-    var nsfwAvailability = nsfwRecord.status;
-    var testDisabled = Boolean(state.settingsBusy)
-        || settingsTaskIsActive();
-    var status = basicRecord.stale ? {
-        available: "上次可用",
-        unavailable: "上次不可用",
-        error: "上次失败",
-    }[availability] : {
-        untested: "未测试",
-        testing: "测试中",
-        available: "可用",
-        unavailable: "不可用",
-    }[availability];
-    var nsfwStatus = nsfwRecord.stale ? {
-        available: "NSFW 上次可用",
-        restricted: "NSFW 上次受限",
-        error: "NSFW 上次失败",
-    }[nsfwAvailability] : {
-        untested: "NSFW 未测试",
-        testing: "NSFW 测试中",
-        available: "NSFW 可用",
-        restricted: "NSFW 受限",
-        error: "NSFW 测试失败",
-    }[nsfwAvailability];
-    return '<div class="model-row" data-model-row="' + escapeHtml(item.id) + '">'
+    var basic = modelTestRecord(state.modelAvailability, item.id);
+    var adult = modelTestRecord(state.modelNsfwAvailability, item.id);
+    var stage = typeof modelTestStage === "function" ? modelTestStage(item, "basic") : "";
+    var adultStage = typeof modelTestStage === "function" ? modelTestStage(item, "adult") : "";
+    var disabled = state.settingsBusy || settingsTaskIsActive() || benchmarkIsActive() || item.nonText;
+    var busy = ["testing", "stopping"].includes(stage || adultStage);
+    var causes = [];
+    if (item.nonText) {
+        causes.push("仅输出" + modelOutputLabel(item) + "，已跳过文字翻译和测试");
+    } else {
+        if (!stage && failedModelTest(basic) && basic.reason_detail) causes.push(basic.reason_detail);
+        if (!adultStage && failedModelTest(adult) && adult.reason_detail) causes.push("成人测试 · " + adult.reason_detail);
+    }
+    var details = causes.length ? '<small class="model-issue">' + escapeHtml(causes.join("　")) + '</small>' : "";
+    var controls = item.nonText ? '<span class="availability-badge unsupported">非文本模型</span>'
+        : modelStatusBadge(basic, stage, false) + modelStatusBadge(adult, adultStage, true)
+        + rowTestButton(item, stage, false, disabled) + rowTestButton(item, adultStage, true, disabled);
+    return '<div class="model-row' + (busy ? " is-probing" : "") + '" data-model-row="' + escapeHtml(item.id) + '">'
         + '<input type="checkbox" data-model-enabled="' + escapeHtml(item.id) + '"'
-        + (item.enabled ? " checked" : "") + ' aria-label="启用 ' + escapeHtml(item.name) + '">'
+        + (item.nonText ? ' data-unsupported="true"' : "")
+        + (item.enabled && !item.nonText ? " checked" : "") + (disabled ? " disabled" : "")
+        + ' aria-label="启用 ' + escapeHtml(item.name) + '">'
         + '<span class="model-row-copy"><span class="model-row-name" title="' + escapeHtml(item.name)
-        + '">' + escapeHtml(item.name) + '</span><small>' + escapeHtml(modelTestTimeSummary(basicRecord, nsfwRecord))
-        + "</small></span>"
-        + '<span class="availability-badge ' + availability + (basicRecord.stale ? " stale" : "") + '">' + status + "</span>"
-        + '<span class="availability-badge ' + nsfwAvailability + (nsfwRecord.stale ? " stale" : "") + '">' + nsfwStatus + "</span>"
-        + '<button type="button" class="btn btn-secondary btn-sm" data-test-model="' + escapeHtml(item.id) + '"'
-        + (testDisabled ? " disabled" : "") + ">"
-        + (availability === "testing" ? "测试中…" : "测试可用性") + "</button>"
-        + '<button type="button" class="btn btn-secondary btn-sm" data-test-model-nsfw="' + escapeHtml(item.id) + '"'
-        + (testDisabled ? " disabled" : "") + ">"
-        + (nsfwAvailability === "testing" ? "测试中…" : "测试 NSFW") + "</button></div>";
+        + '">' + escapeHtml(item.name) + '</span><small>' + escapeHtml(modelTestTimeSummary(basic, adult))
+        + '</small></span>' + controls + details + '</div>';
 }
 
 function renderSettingsStatus() {
@@ -322,7 +383,7 @@ function settingsKeyOptional() {
 
 function updateSettingsControls() {
     var active = settingsTaskIsActive(), operationsBlocked = active || benchmarkIsActive();
-    var busy = Boolean(state.settingsBusy);
+    var busy = Boolean(state.settingsBusy || (typeof activeModelOperation !== "undefined" && activeModelOperation));
     if (typeof syncConnectionControls === "function") syncConnectionControls(operationsBlocked || busy || !state.settings);
     var writable = !state.settings || !state.settings.file || state.settings.file.writable;
     var secretDirty = Boolean(el("settings-api-key").value.trim() || el("settings-clear-key").checked);
@@ -330,10 +391,13 @@ function updateSettingsControls() {
     var ordinaryError = typeof settingsAutosaveError === "string" ? settingsAutosaveError : "";
     var saveError = ordinaryError || state.settingsSecretError || "";
     el("settings-fieldset").disabled = operationsBlocked || busy;
+    el("settings-extras").disabled = operationsBlocked || busy;
+    ["btn-model-select-all", "btn-model-select-none", "btn-model-add", "settings-model-manual",
+        "btn-retest-failed"].forEach(function (id) { el(id).disabled = operationsBlocked || busy; });
     el("settings-dirty-badge").className = "status-badge "
         + (busy || autosaving ? "running" : saveError || secretDirty ? "warning" : "neutral");
     el("settings-dirty-badge").textContent = busy
-        ? { loading: "正在加载", saving: "正在保存", connecting: "正在连接", authorizing: "等待授权", discovering: "正在获取模型", testing: "正在测试模型", switching: "正在切换提供商" }[state.settingsBusy]
+        ? { loading: "正在加载", saving: "正在保存", connecting: "正在连接", authorizing: "等待授权", discovering: "正在获取模型", testing: "正在测试模型", switching: "正在切换提供商" }[state.settingsBusy] || "正在请求模型"
         : autosaving ? "自动保存中" : saveError ? "保存失败" : secretDirty ? "密钥待确认" : state.settingsDirty ? "待自动保存" : "已保存";
     el("btn-settings-refresh").disabled = busy || autosaving;
     el("settings-api-profile").disabled = operationsBlocked || busy || autosaving || state.settingsDirty;
@@ -351,11 +415,14 @@ function updateSettingsControls() {
         || (!el("settings-clear-key").checked && !el("settings-api-key").value.trim());
     var retry = el("btn-settings-retry");
     if (retry) { retry.hidden = !ordinaryError; retry.disabled = operationsBlocked || busy || autosaving; }
-    var noEnabledModels = !currentModelCatalog().some(function (item) { return item.enabled; });
+    var totalEnabled = currentModelCatalog().filter(function (item) { return item.enabled && !item.nonText; }).length;
+    var noEnabledModels = !totalEnabled;
+    el("btn-test-enabled-models").textContent = "测试已勾选 (" + totalEnabled + ")";
+    el("btn-test-enabled-nsfw").textContent = "成人内容测试 (" + totalEnabled + ")";
     el("btn-test-enabled-models").disabled = operationsBlocked || busy || noEnabledModels;
     el("btn-test-enabled-nsfw").disabled = operationsBlocked || busy || noEnabledModels;
-    all("[data-test-model], [data-test-model-nsfw]", el("settings-model-list")).forEach(function (button) {
-        button.disabled = operationsBlocked || busy;
+    all("[data-test-model], [data-test-model-nsfw], [data-model-enabled]", el("settings-model-list")).forEach(function (button) {
+        button.disabled = operationsBlocked || busy || button.dataset?.unsupported === "true";
     });
     el("settings-key-state").textContent = secretDirty ? "待确认保存"
         : settingsKeyOptional() && !state.settings?.api?.api_key_configured ? "本机连接，密钥可选" : missingSavedKey ? "未配置" : "已配置";
@@ -372,6 +439,14 @@ function markSettingsDirty(connectionChanged, immediate) {
 }
 function setSettingsBusy(mode) {
     state.settingsBusy = mode || "";
+    if (!mode && state.deferredModelCatalog) {
+        state.deferredModelCatalog = false;
+        if (!state.settingsDirty && state.settings) {
+            initializeModelCatalog();
+            renderSettingsModelPicker();
+        }
+    }
+    if (typeof updateActionStates === "function") updateActionStates();
     if (el("settings-fieldset")) { updateSettingsControls(); renderModelBenchmark(); }
 }
 
@@ -385,8 +460,10 @@ function settingsPayload(includeSecret) {
         api_base_url: el("settings-base-url").value.trim(),
         api_models: state.modelCatalog.api.map(function (item) { return item.name; }),
         disabled_api_models: state.modelCatalog.api.filter(function (item) {
-            return !item.enabled;
+            return item.nonText ? item.explicitlyDisabled : !item.enabled;
         }).map(function (item) { return item.name; }),
+        api_non_text_outputs: Object.fromEntries(state.modelCatalog.api.filter(function (item) { return item.nonText; })
+            .map(function (item) { return [item.name, item.outputs]; })),
         api_protocol_mode: "auto",
         api_model_endpoints: Object.fromEntries(state.modelCatalog.api.filter(function (item) { return (item.supported_endpoint_types || []).length; })
             .map(function (item) { return [item.name, item.supported_endpoint_types.slice()]; })),
@@ -449,19 +526,28 @@ async function connectSettingsProvider() {
     if (provider === "api" && (el("settings-api-key").value.trim() || !(state.settings.api || {}).api_key_configured)) {
         if (!await saveSettings({ preventDefault: function () {} })) return;
     }
-    setSettingsBusy("connecting");
+    var operation = newModelOperation("discovery");
+    if (!operation) return;
+    operation.label = "正在获取模型目录…";
+    operation.detail = provider === "api" ? activeApiProviderName() : "Ollama";
+    setSettingsBusy("discovering");
+    renderModelActivity(operation);
     var discovered = false;
     try {
         var previousDefault = el("settings-default-model").value;
-        var result = await API.post("/settings/models/discover", { provider: provider });
+        var result = await requestWithStop(operation, "/settings/models/discover", { provider: provider });
+        if (!result || operation.stopping) {
+            operation.detail = "已保留原目录";
+            return;
+        }
         if (!result.ok || !Array.isArray(result.models) || !result.models.length) {
             throw new Error(result.warning || "未获取到模型，已保留原目录。请检查地址、密钥或手动添加模型。");
         }
         var previous = new Map(currentModelCatalog().map(function (item) { return [item.id, item]; }));
         state.modelCatalog[provider] = (result.models || []).map(function (item) {
             var old = previous.get(item.id);
-            return modelCatalogEntry(provider, item.name, old ? old.enabled : true, "",
-                item.supported_endpoint_types || (old && old.supported_endpoint_types) || []);
+            return modelCatalogEntry(provider, item.name, old ? (old.nonText ? !old.explicitlyDisabled : old.enabled) : true, "",
+                item.supported_endpoint_types || (old && old.supported_endpoint_types) || [], item.non_text_outputs);
         });
         if (provider === "api") {
             var seen = new Set(state.modelCatalog.api.map(function (item) { return item.id; }));
@@ -476,11 +562,16 @@ async function connectSettingsProvider() {
         }
         discovered = true;
         el("settings-connect-note").textContent = "已获取 " + result.models.length + " 个模型";
-        toast("模型目录已更新", "success");
+        operation.label = "已获取 " + result.models.length + " 个模型";
     } catch (error) {
-        toast(error.message, "error");
+        operation.failed = true;
+        operation.label = "获取失败";
+        operation.detail = error.message;
         el("settings-connect-note").textContent = "获取失败：" + error.message;
     } finally {
+        operation.finished = true;
+        finishModelOperation(operation);
+        renderModelActivity(operation);
         setSettingsBusy("");
     }
     if (discovered) {
@@ -490,7 +581,7 @@ async function connectSettingsProvider() {
 }
 
 function setAllCurrentModels(enabled) {
-    currentModelCatalog().forEach(function (item) { item.enabled = enabled; });
+    currentModelCatalog().forEach(function (item) { if (!item.nonText) item.enabled = enabled; });
     renderSettingsModelPicker();
     markSettingsDirty(false, true);
 }
@@ -515,6 +606,22 @@ function addSettingsModel() {
 
 function bindSettingsEvents() {
     bindModelBenchmarkEvents();
+    el("btn-stop-model-tests").addEventListener("click", function () { stopModelOperation(); });
+    el("btn-dismiss-model-activity").addEventListener("click", function () { el("model-activity").hidden = true; });
+    el("btn-model-show-failures").addEventListener("click", function () {
+        el("settings-model-tools").open = true;
+        el("settings-model-search").value = "";
+        el("settings-model-filter").value = state.lastModelTestKind === "adult" ? "adult" : "failed";
+        renderSettingsModelPicker();
+        el("settings-model-list").scrollTop = 0;
+        el("settings-model-tools").scrollIntoView({block: "nearest"});
+    });
+    el("btn-retest-failed").addEventListener("click", function () {
+        var filter = el("settings-model-filter").value;
+        if (!["failed", "adult"].includes(filter)) return;
+        var rows = visibleSettingsModels(enabledModelsForCurrentProvider());
+        runModelTests(filter === "failed" ? "basic" : "adult", new Set(rows.map(function (item) { return item.id; })));
+    });
     el("settings-form").addEventListener("submit", saveSettings);
     if (el("btn-settings-retry")) el("btn-settings-retry").addEventListener("click", function () { flushSettingsAutosave(); });
     el("settings-api-profile").addEventListener("change", activateApiProvider);
@@ -537,17 +644,22 @@ function bindSettingsEvents() {
     el("btn-model-select-all").addEventListener("click", function () { setAllCurrentModels(true); });
     el("btn-model-select-none").addEventListener("click", function () { setAllCurrentModels(false); });
     el("settings-model-search").addEventListener("input", renderSettingsModelPicker);
+    el("settings-model-filter").addEventListener("change", function () {
+        el("settings-model-list").scrollTop = 0;
+        renderSettingsModelPicker();
+    });
     el("settings-model-list").addEventListener("change", function (event) {
         var checkbox = event.target.closest("[data-model-enabled]");
         if (!checkbox) return;
         var item = currentModelCatalog().find(function (entry) {
             return entry.id === checkbox.dataset.modelEnabled;
         });
-        if (item) item.enabled = checkbox.checked;
+        if (item && !item.nonText) item.enabled = checkbox.checked;
         renderModelPickerMetadata();
         markSettingsDirty(false, true);
     });
     el("settings-model-list").addEventListener("click", function (event) {
+        if (event.target.closest("[data-stop-model-test]")) { stopModelOperation(); return; }
         var nsfwButton = event.target.closest("[data-test-model-nsfw]");
         if (nsfwButton) {
             testModelNsfwAvailability(nsfwButton.dataset.testModelNsfw);
@@ -562,6 +674,8 @@ function bindSettingsEvents() {
         state.primaryModel = "";
         if (state.review) state.review.retryModel = "";
         el("settings-model-search").value = "";
+        el("settings-model-filter").value = "all";
+        el("model-activity").hidden = true;
         renderSettingsModelPicker();
         el("settings-connect-note").textContent = currentModelCatalog().length
             ? "已读取 " + currentModelCatalog().length + " 个模型" : "请连接服务或手动添加模型";

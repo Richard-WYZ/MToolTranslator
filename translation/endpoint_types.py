@@ -14,6 +14,32 @@ SUPPORTED_PROTOCOLS = ("chat_completions", "messages", "responses")
 KNOWN_ENDPOINT_SUFFIXES = ("/chat/completions", "/messages", "/responses", "/models")
 
 
+def non_text_outputs(item: Any) -> list[str]:
+    """An absent or ambiguous catalog declaration leaves the model eligible for testing."""
+    if not isinstance(item, dict):
+        return []
+    modalities = item.get("modalities")
+    architecture = item.get("architecture")
+    raw = (
+        item.get("non_text_outputs") or item.get("output_modalities")
+        or (modalities.get("output") if isinstance(modalities, dict) else None)
+        or (architecture.get("output_modalities") if isinstance(architecture, dict) else None)
+    )
+    if not isinstance(raw, (tuple, list)) or not all(isinstance(value, str) for value in raw):
+        return []
+    outputs = {value.strip().lower() for value in raw}
+    return sorted(outputs) if outputs <= {"image", "video", "audio", "embedding", "embeddings", "speech"} else []
+
+
+def normalize_output_map(value: Any) -> dict[str, list[str]]:
+    if not isinstance(value, dict):
+        return {}
+    return {
+        name.removeprefix("api:"): outputs for name, raw in value.items()
+        if isinstance(name, str) and (outputs := non_text_outputs({"non_text_outputs": raw}))
+    }
+
+
 def normalize_protocol(value: Any) -> str:
     rendered = str(value or "").strip().lower().replace("-", "_")
     aliases = {

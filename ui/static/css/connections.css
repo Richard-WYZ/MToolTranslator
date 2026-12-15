@@ -23,3 +23,69 @@
 #settings-active-provider[hidden] { display: none; }
 #settings-connect-note:empty { display: none; }
 #settings-provider, #settings-default-model, #settings-api-profile { min-width: 0; }
+
+/* Progress and cancellation stay next to the operation that owns them. */
+.probe-actions, .availability-badge { display: inline-flex; align-items: center; gap: 6px; }
+.activity-spinner {
+    display: inline-block; width: 15px; height: 15px; flex: 0 0 auto; vertical-align: middle;
+    color: var(--primary); border: 2px solid #c1d3f5; border-top-color: currentColor;
+    border-right-color: currentColor; border-radius: 50%;
+    animation: model-spin .75s linear infinite;
+}
+@keyframes model-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) {
+    .activity-spinner { animation: none; }
+}
+.model-activity {
+    display: flex; align-items: center; gap: 13px; padding: 12px 15px;
+    background: #f3f7ff; color: #194397; border: 1px solid #d3e1fc;
+    border-radius: 10px; margin-top: 12px;
+}
+.model-activity.working {
+    position: sticky; top: 8px; z-index: 10; box-shadow: 0 3px 10px #1537780a;
+}
+.model-activity .activity-spinner { width: 20px; height: 20px; }
+.model-activity-copy { flex: 1 1 auto; min-width: 0; }
+.model-activity-copy strong, .model-activity-copy small { display: block; overflow-wrap: anywhere; }
+.model-activity-copy strong { font-size: 13px; }
+.model-activity-copy small { color: var(--muted); font-size: 12px; margin-top: 3px; }
+.model-activity-copy progress {
+    display: block; width: 100%; margin: 8px 0 2px; height: 5px;
+    border: 0; border-radius: 4px; overflow: hidden; background: #dbe6fb; accent-color: var(--primary);
+}
+.model-activity-copy progress::-webkit-progress-bar { background: #dbe6fb; }
+.model-activity-copy progress::-webkit-progress-value { background: var(--primary); }
+.model-activity.done { color: #0b6c54; background: #ecf9f4; border-color: #bfe8db; }
+.model-activity.stopped { color: var(--ink); background: #f5f8fc; border-color: var(--line); }
+.model-activity.attention { color: #835310; background: #fff9ec; border-color: #f3deac; }
+#settings-model-tools > summary { line-height: 1.7; }
+.test-summary { color: var(--muted); font-weight: 500; margin-left: 14px; }
+#settings-model-filter { flex: 0 0 148px; font-size: 13px; }
+#settings-model-tools .model-picker { margin: 0; border: 0; background: transparent; padding: 8px 14px 14px; }
+#settings-model-list { max-height: clamp(260px, 43vh, 520px); overflow-anchor: none; }
+#settings-model-list .model-row {
+    grid-template-columns: 18px minmax(140px, 1fr) auto auto auto auto;
+    row-gap: 3px; padding: 10px 12px;
+}
+.model-row.is-probing { background: #f0f5ff; box-shadow: inset 3px 0 var(--primary); }
+.model-row .model-issue {
+    grid-column: 2 / -1; font-size: 12px; line-height: 1.55; color: #9a3d20;
+    white-space: normal; overflow-wrap: anywhere;
+}
+.model-row .availability-badge { font-weight: 600; justify-content: center; }
+.availability-badge.queued, .availability-badge.unsupported { color: #59697e; background: #edf1f7; }
+.availability-badge.stopping { color: #875314; background: #fff4d5; }
+.availability-badge .activity-spinner { width: 12px; height: 12px; }
+#settings-model-list .model-row [data-unsupported=true] ~ .model-issue { color: var(--muted); }
+#settings-form .model-benchmark:not([open]) { padding: 0; background: white; border-color: var(--line); }
+#settings-form .model-benchmark[open] { padding-top: 0; }
+.model-activity [id^=btn-stop], #btn-stop-ai-test, #btn-stop-quick-connect, #btn-benchmark-cancel {
+    flex: none; border-color: #e5bebe; color: var(--danger); background: #fff;
+}
+@media (max-width: 960px) {
+    #settings-model-list .model-row { gap: 5px; padding: 9px 8px; }
+    #settings-model-list .btn { padding: 0 7px; }
+    #settings-model-list .availability-badge { font-size: 11px; padding: 3px 5px; }
+    .model-picker-toolbar { flex-wrap: wrap; }
+    .model-picker-toolbar input { min-width: 165px; }
+}

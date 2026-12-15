@@ -1,9 +1,11 @@
 from __future__ import annotations
 
-from typing import Any, MutableMapping
 from collections import ChainMap
+from typing import Any, MutableMapping
 
-from fastapi import APIRouter
+from fastapi import APIRouter, HTTPException, Path, Query
+from fastapi.responses import JSONResponse
+
 from app.routes.connections import create_router as create_connections_router
 
 from app.schemas import (
@@ -21,6 +23,7 @@ from app.services.model_benchmark import (
     cancel_benchmark,
     start_benchmark,
 )
+from app.services.model_operations import ID_PATTERN, cancel_operation, foreground_operation
 from app.services.settings import (
     activate_api_profile,
     discover_provider_models,
@@ -39,8 +42,6 @@ def create_router(*, tasks: MutableMapping[str, Any], ai_review_tasks: MutableMa
 
     def require_benchmark_idle() -> None:
         if benchmark_active():
-            from fastapi import HTTPException
-
             raise HTTPException(status_code=409, detail="Wait for the model benchmark to finish")
 
     router.include_router(create_connections_router(all_tasks, require_benchmark_idle))
@@ -57,18 +58,26 @@ def create_router(*, tasks: MutableMapping[str, Any], ai_review_tasks: MutableMa
     @router.post("/api/settings/connection-test")
     def connection_test(req: SettingsConnectionTestRequest):
         require_benchmark_idle()
-        return test_connection(
-            req.provider,
-            req.model,
-            all_tasks(),
-            test_kind=req.test_kind,
-            protocol=req.protocol,
-        )
+        try:
+            with foreground_operation(req.operation_id):
+                return test_connection(
+                    req.provider, req.model, all_tasks(), test_kind=req.test_kind, protocol=req.protocol,
+                )
+        except HTTPException as exc:
+            status = getattr(exc, "test_status", None)
+            if status is None:
+                raise
+            return JSONResponse(status_code=exc.status_code, content={"detail": exc.detail, "test_status": status})
+
+    @router.post("/api/settings/operations/{operation_id}/cancel")
+    def stop_operation(operation_id: str = Path(pattern=ID_PATTERN)):
+        return {"ok": True, "cancelled": cancel_operation(operation_id)}
 
     @router.post("/api/settings/models/discover")
     def discover_models(req: SettingsModelDiscoveryRequest):
         require_benchmark_idle()
-        return discover_provider_models(req.provider, all_tasks())
+        with foreground_operation(req.operation_id):
+            return discover_provider_models(req.provider, all_tasks())
 
     @router.post("/api/settings/providers/activate")
     def activate_provider(req: SettingsProviderActivateRequest):
@@ -80,12 +89,12 @@ def create_router(*, tasks: MutableMapping[str, Any], ai_review_tasks: MutableMa
         return benchmark_status()
 
     @router.post("/api/settings/benchmark/start")
-    def begin_benchmark(req: SettingsBenchmarkStartRequest):
-        return start_benchmark(req.provider, req.models, req.mode, all_tasks())
+    def begin_benchmark(req: SettingsBenchmarkStartRequest, task_id: str | None = Query(None, pattern=ID_PATTERN)):
+        return start_benchmark(req.provider, req.models, req.mode, all_tasks(), task_id=task_id)
 
     @router.post("/api/settings/benchmark/cancel")
-    def stop_benchmark():
-        return cancel_benchmark()
+    def stop_benchmark(task_id: str | None = Query(None, pattern=ID_PATTERN)):
+        return cancel_benchmark(task_id=task_id)
 
     @router.post("/api/settings/benchmark/apply")
     def apply_benchmark(req: SettingsBenchmarkApplyRequest):

@@ -14,18 +14,23 @@ var API = {
             response = await fetch("/api" + path, options);
         } catch (error) {
             if (error && error.name === "AbortError") throw error;
-            throw new Error("无法连接到本机翻译服务");
+            var offline = new Error("无法连接到本机翻译服务");
+            offline.localServiceUnavailable = true;
+            throw offline;
         }
         if (!response.ok) {
             var payload = await response.json().catch(function () { return {}; });
             var detail = payload.detail;
             if (Array.isArray(detail)) detail = detail.map(function (item) { return item.msg; }).join("，");
-            throw new Error(detail || ("请求失败（HTTP " + response.status + "）"));
+            var failure = new Error(detail || ("请求失败（HTTP " + response.status + "）"));
+            failure.testStatus = payload.test_status;
+            failure.httpStatus = response.status;
+            throw failure;
         }
         return response.json();
     },
     get: function (path, requestOptions) { return this.request("GET", path, undefined, requestOptions); },
-    post: function (path, body) { return this.request("POST", path, body); },
+    post: function (path, body, options) { return this.request("POST", path, body, options); },
     put: function (path, body) { return this.request("PUT", path, body); },
     delete: function (path) { return this.request("DELETE", path); },
     upload: async function (file, sourceToken) {

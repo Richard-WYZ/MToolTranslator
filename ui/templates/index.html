@@ -126,6 +126,11 @@
                             <button id="btn-refresh-models" class="icon-only btn btn-ghost btn-sm" aria-label="刷新模型" title="刷新模型"><svg class="icon" aria-hidden="true" width="18" height="18"><use href="#icon-refresh"/></svg></button>
                             <button type="button" class="icon-only btn btn-secondary btn-sm" data-nav="settings" id="btn-open-settings" aria-label="模型设置" title="模型设置"><svg class="icon" aria-hidden="true" width="18" height="18"><use href="#icon-settings"/></svg><span id="model-setup-label" hidden>模型设置</span></button>
                         </div>
+                        <div id="translation-refresh" class="probe-actions hint" role="status" hidden>
+                            <i class="activity-spinner" aria-hidden="true"></i>
+                            <span id="translation-refresh-label">正在刷新模型目录…</span>
+                            <button type="button" id="btn-stop-refresh" class="btn btn-secondary btn-sm">停止刷新</button>
+                        </div>
                         <p id="model-help" class="hint" hidden></p>
                         <details id="translation-options" class="simple-details">
                             <summary>翻译方案与高级设置 <span class="step-state" id="profile-step-state">默认方案</span></summary>
@@ -322,6 +327,7 @@
                         <select id="retry-model" title="每批重译一次，仅应用通过检查的结果"></select>
                     </div>
                     <div class="review-run" id="review-run" hidden>
+                        <span id="review-run-spinner" class="activity-spinner" aria-hidden="true" hidden></span>
                         <span id="review-run-note" role="status"></span>
                         <button id="btn-ai-review-stop" class="btn btn-ghost btn-sm" hidden>停止</button>
                         <button id="btn-ai-review-resume" class="btn btn-secondary btn-sm" hidden>继续任务</button>
@@ -338,7 +344,14 @@
                     <details class="ai-review-options"><summary>模型与检查选项</summary><div class="ai-review-controls">
                         <div class="field"><label for="ai-review-model">主复核模型</label><select id="ai-review-model"><option value="auto">自动选择（推荐）</option></select></div>
                         <div class="field"><label for="ai-verifier-model">验证模型</label><select id="ai-verifier-model"><option value="auto">自动选择不同模型</option></select></div>
-                        <div class="field"><label for="ai-sensitive-model">敏感内容模型</label><select id="ai-sensitive-model"><option value="auto">自动选择已测试模型</option></select><button id="btn-ai-sensitive-test" type="button" class="btn btn-ghost btn-sm">测试成人内容兼容性</button><small id="ai-sensitive-test-note">可选测试，会发送一条请求。</small></div>
+                        <div class="field"><label for="ai-sensitive-model">敏感内容模型</label><select id="ai-sensitive-model"><option value="auto">自动选择已测试模型</option></select>
+                            <div class="probe-actions">
+                                <button id="btn-ai-sensitive-test" type="button" class="btn btn-ghost btn-sm">测试成人内容兼容性</button>
+                                <span id="ai-test-spinner" class="activity-spinner" aria-hidden="true" hidden></span>
+                                <button id="btn-stop-ai-test" type="button" class="btn btn-secondary btn-sm" hidden>停止测试</button>
+                            </div>
+                            <small id="ai-sensitive-test-note" role="status">可选测试，会发送一条请求。</small>
+                        </div>
                         <label class="check-row ai-review-retry"><input id="ai-auto-retry" type="checkbox" checked><span><strong>自动重试</strong><small>只重试未解决项；连续 3 轮无成功后停止</small></span></label>
                     </div></details>
                     <div class="ai-review-actions">
@@ -494,7 +507,9 @@
                         <button class="btn btn-primary" type="button" id="btn-setup-manual" aria-expanded="false" aria-controls="connection-setup">＋ API / 手动添加</button>
                     </div>
                     <div id="connection-feedback" class="connection-feedback" role="status" aria-live="polite" hidden>
+                        <span id="quick-connect-spinner" class="activity-spinner" aria-hidden="true" hidden></span>
                         <span id="connection-message"></span>
+                        <button id="btn-stop-quick-connect" type="button" class="btn btn-secondary btn-sm" hidden>停止连接</button>
                         <a id="login-link" target="_blank" rel="noopener noreferrer" hidden>打开授权页</a>
                         <button id="btn-cancel-login" type="button" class="btn btn-secondary btn-sm" hidden>取消登录</button>
                         <button id="btn-configure-failed" type="button" class="btn btn-ghost btn-sm" hidden>修改连接</button>
@@ -587,8 +602,20 @@
                                 </div>
                             </div>
 
-                            <details id="settings-model-tools" class="settings-advanced">
-                                <summary>模型管理与测试</summary>
+                        </fieldset>
+                        <div id="model-activity" class="model-activity" hidden>
+                            <span id="model-activity-spinner" class="activity-spinner" aria-hidden="true"></span>
+                            <div class="model-activity-copy">
+                                <strong id="model-activity-label" role="status" aria-live="polite"></strong>
+                                <small id="model-activity-detail"></small>
+                                <progress id="model-activity-progress" value="0" max="1" aria-label="测试进度"></progress>
+                            </div>
+                            <button type="button" id="btn-stop-model-tests" class="btn btn-secondary btn-sm">停止测试</button>
+                            <button type="button" id="btn-model-show-failures" class="btn btn-secondary btn-sm" hidden>查看失败项</button>
+                            <button type="button" id="btn-dismiss-model-activity" class="btn btn-ghost btn-sm icon-only" title="收起结果" aria-label="收起结果" hidden><svg class="icon" aria-hidden="true"><use href="#icon-close"/></svg></button>
+                        </div>
+                        <details id="settings-model-tools" class="settings-advanced">
+                                <summary>模型管理与测试<span id="model-test-summary" class="test-summary"></span></summary>
                             <section class="model-picker">
                                 <div class="model-picker-heading">
                                     <div>
@@ -602,7 +629,16 @@
                                     </div>
                                 </div>
                                 <div class="model-picker-toolbar">
-                                    <input id="settings-model-search" type="search" placeholder="搜索当前提供方模型">
+                                    <input id="settings-model-search" type="search" aria-label="搜索模型或失败原因" placeholder="搜索模型、错误原因或 HTTP 状态码">
+                                    <select id="settings-model-filter" aria-label="按测试结果筛选">
+                                        <option value="all">全部模型</option>
+                                        <option value="failed">普通测试失败</option>
+                                        <option value="available">普通测试通过</option>
+                                        <option value="untested">待测试</option>
+                                        <option value="adult">成人测试未通过</option>
+                                        <option value="unsupported">非文本模型</option>
+                                    </select>
+                                    <button id="btn-retest-failed" type="button" class="btn btn-secondary btn-sm" hidden>重测失败项</button>
                                     <button id="btn-model-select-all" type="button" class="btn btn-ghost btn-sm">全选</button>
                                     <button id="btn-model-select-none" type="button" class="btn btn-ghost btn-sm">全不选</button>
                                 </div>
@@ -631,13 +667,14 @@
                                     </div>
                                 </div>
                                 <div id="benchmark-progress" class="benchmark-progress" hidden>
-                                    <div><span id="benchmark-progress-label">准备中</span><strong id="benchmark-progress-value">0%</strong></div>
+                                    <div><span class="probe-actions"><i class="activity-spinner" aria-hidden="true"></i><span id="benchmark-progress-label">准备中</span></span><strong id="benchmark-progress-value">0%</strong></div>
                                     <div class="progress-track"><span id="benchmark-progress-bar"></span></div>
                                 </div>
                                 <div id="benchmark-empty" class="model-empty">测试会产生模型用量。可先在模型管理中勾选少量候选模型，再选择快速测试。</div>
                                 <div id="benchmark-results" hidden></div>
                             </details>
 
+                        <fieldset id="settings-extras">
                             <details id="settings-advanced" class="settings-advanced">
                                 <summary>高级连接设置</summary>
                                 <div class="settings-form-grid advanced-settings-grid">

@@ -21,21 +21,45 @@ function loadModels(showNotice, options) {
     return promise;
 }
 
-async function fetchModelCatalog(context, local, refresh, showNotice) {
+async function refreshTranslationModels() {
+    if (modelTestsAreBlocked()) return;
+    var operation = newModelOperation("refresh");
+    if (!operation) return;
+    el("translation-refresh").hidden = false;
+    el("translation-refresh-label").textContent = "正在刷新模型目录…";
+    el("btn-stop-refresh").disabled = false;
+    el("btn-refresh-models").disabled = true;
+    try {
+        await fetchModelCatalog(modelCatalogContext(), true, true, true, operation);
+    } finally {
+        finishModelOperation(operation);
+        el("translation-refresh").hidden = true;
+        el("btn-refresh-models").disabled = false;
+        if (state.settings) updateSettingsControls();
+    }
+}
+
+async function fetchModelCatalog(context, local, refresh, showNotice, operation) {
     try {
         if (local && !(state.runtime && state.runtime.providers && state.runtime.providers.ollama && state.runtime.providers.ollama.configured)) {
             el("local-profile-note").textContent = "正在检测本地模型…";
         }
-        var payload = await API.get("/models" + (local ? "?discover_local=true&refresh=" + (refresh ? "true" : "false") : ""));
+        var path = "/models" + (local ? "?discover_local=true&refresh=" + (refresh ? "true" : "false") : "");
+        var payload = operation ? await requestWithStop(operation, path) : await API.get(path);
+        if (!payload || operation?.stopping) return;
         // A provider may have changed while an optional local probe was running.
         if (context !== modelCatalogContext()) return loadModels(false);
         state.models = (payload.models || []).filter(function (model) { return model.enabled !== false; });
         state.runtime = payload.runtime || {};
         state.modelDiscovery = payload.discovery || {};
+        if (state.settings?.api && state.modelDiscovery.non_text_outputs) {
+            state.settings.api.non_text_outputs = state.modelDiscovery.non_text_outputs;
+            if (!state.settingsDirty && state.settingsBusy === "loading") state.deferredModelCatalog = true;
+        }
         configureProfiles();
         renderProfile();
         if (state.page === "review") populateAIReviewModels();
-        if (state.settings && !state.settingsDirty) {
+        if (state.settings && !state.settingsDirty && !state.settingsBusy) {
             initializeModelCatalog();
             renderSettings();
         }

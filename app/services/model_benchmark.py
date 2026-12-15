@@ -3,28 +3,34 @@ from __future__ import annotations
 import threading
 import time
 import uuid
+from functools import partial
 from typing import Any, MutableMapping
 
 from fastapi import HTTPException
 
+from app.services.model_operations import OperationCancelled, cancel_operation, operation_commit, operation_scope
+from app.services.model_diagnostics import analyze_error, diagnose_test
 from app.services.settings import ACTIVE_TASK_STATES, public_settings, set_default_model_setting
-from translation.benchmark.runner import BenchmarkCancelled, run_benchmark
+from translation.benchmark.runner import BenchmarkCancelled, run_benchmark as run_samples
 from translation.benchmark.suite import cases_for_mode
 from translation.benchmark.store import apply_strategy, load_benchmark, save_benchmark
 from translation.config import disabled_models
+from translation.models.router import configured_non_text_outputs
 
 
 BENCHMARK_ACTIVE_STATES = {"starting", "running", "stopping"}
+run_benchmark = partial(run_samples, error_classifier=analyze_error)
 
 
 class ModelBenchmarkTask:
-    def __init__(self, provider: str, models: list[str], mode: str):
-        self.task_id = uuid.uuid4().hex
+    def __init__(self, provider: str, models: list[str], mode: str, *, task_id: str | None = None):
+        self.task_id = task_id or uuid.uuid4().hex
         self.provider = provider
         self.models = list(models)
         self.mode = mode
         self.status = "idle"
         self.completed = 0
+        self.skipped = 0
         cases, repetitions = cases_for_mode(mode)
         self.total = len(cases) * repetitions * len(models)
         self.current_model = ""
@@ -47,10 +53,12 @@ class ModelBenchmarkTask:
 
     def cancel(self) -> None:
         with self._lock:
-            if self.status in BENCHMARK_ACTIVE_STATES:
-                self.status = "stopping"
-                self.updated_at = time.time()
-                self._cancel_event.set()
+            if self.status not in {"starting", "running"}:
+                return
+            self.status = "stopping"
+            self.updated_at = time.time()
+            self._cancel_event.set()
+        cancel_operation(self.task_id)
 
     def progress(self) -> dict[str, Any]:
         with self._lock:
@@ -62,8 +70,9 @@ class ModelBenchmarkTask:
                 "models": list(self.models),
                 "mode": self.mode,
                 "completed": self.completed,
+                "skipped": self.skipped,
                 "total": self.total,
-                "percentage": round(self.completed / self.total * 100.0, 1) if self.total else 0.0,
+                "percentage": round((self.completed + self.skipped) / self.total * 100.0, 1) if self.total else 0.0,
                 "current_model": self.current_model,
                 "current_case": self.current_case,
                 "elapsed_seconds": round(elapsed, 1),
@@ -73,8 +82,11 @@ class ModelBenchmarkTask:
 
     def _update(self, progress: dict[str, Any]) -> None:
         with self._lock:
+            if self._cancel_event.is_set():
+                raise BenchmarkCancelled()
             self.status = "running"
             self.completed = int(progress.get("completed") or 0)
+            self.skipped = int(progress.get("skipped") or 0)
             self.total = int(progress.get("total") or 0)
             self.current_model = str(progress.get("model") or "")
             self.current_case = str(progress.get("case_id") or "")
@@ -82,28 +94,36 @@ class ModelBenchmarkTask:
 
     def _run(self) -> None:
         try:
-            with self._lock:
-                self.status = "running"
-            result = run_benchmark(
-                self.provider,
-                self.models,
-                self.mode,
-                cancel_event=self._cancel_event,
-                progress_callback=self._update,
-            )
-            if not save_benchmark(result):
-                raise OSError("Unable to persist benchmark result")
-            with self._lock:
-                self.result = result
-                self.status = "completed"
-                self.completed = self.total
-        except BenchmarkCancelled:
+            with operation_scope(self.task_id):
+                with self._lock:
+                    if self._cancel_event.is_set():
+                        raise BenchmarkCancelled()
+                    self.status = "running"
+                result = run_benchmark(
+                    self.provider,
+                    self.models,
+                    self.mode,
+                    cancel_event=self._cancel_event,
+                    progress_callback=self._update,
+                )
+                # Only a complete run can replace the last saved recommendation.
+                # A stop accepted during the last request also wins this check.
+                with self._lock, operation_commit(terminal=True):
+                    if self._cancel_event.is_set():
+                        raise BenchmarkCancelled()
+                    if not save_benchmark(result):
+                        raise OSError("Unable to persist benchmark result")
+                    self.result = result
+                    self.status = "completed"
+                    self.completed = self.total - self.skipped
+        except (BenchmarkCancelled, OperationCancelled):
             with self._lock:
                 self.status = "cancelled"
         except Exception as exc:
             with self._lock:
-                self.status = "error"
-                self.error = f"{type(exc).__name__}: {exc}"[:500]
+                self.status = "cancelled" if self._cancel_event.is_set() else "error"
+                if self.status == "error":
+                    self.error = "评测结果保存失败，请检查目录权限和磁盘空间" if isinstance(exc, OSError) else "评测执行失败，请检查连接后重试"
         finally:
             with self._lock:
                 self.finished_at = self.updated_at = time.time()
@@ -116,15 +136,24 @@ _TASK: ModelBenchmarkTask | None = None
 def benchmark_status() -> dict[str, Any]:
     with _LOCK:
         task = _TASK
-    if task:
-        payload = task.progress()
-        if payload["status"] in BENCHMARK_ACTIVE_STATES:
-            return payload
+    payload = task.progress() if task else {"status": "idle", "error": ""}
+    if payload["status"] in BENCHMARK_ACTIVE_STATES:
+        return payload
     stored = load_benchmark()
+    result = stored.get("result")
+    if isinstance(result, dict):
+        # Early versions stored raw provider errors in sample data. Keep the
+        # original report on disk and send only safe aggregates to the UI.
+        rows = []
+        for sample in result.get("results") or []:
+            row = {k: v for k, v in sample.items() if k not in {"sample_results", "errors"}}
+            if sample.get("errors") and not row.get("reason_code"):
+                row.update(diagnose_test({"status": "error", "error_summary": sample["errors"][-1]}))
+            rows.append(row)
+        result = {**result, "results": rows} if "results" in result else result
     return {
-        "status": task.status if task else "idle",
-        "error": task.error if task else "",
-        "result": stored.get("result"),
+        **payload,
+        "result": result,
         "applied": stored.get("applied"),
     }
 
@@ -139,6 +168,8 @@ def start_benchmark(
     models: list[str],
     mode: str,
     tasks: MutableMapping[str, Any],
+    *,
+    task_id: str | None = None,
 ) -> dict[str, Any]:
     global _TASK
     if any(getattr(task, "status", "") in ACTIVE_TASK_STATES for task in tasks.values()):
@@ -150,14 +181,21 @@ def start_benchmark(
     with _LOCK:
         if _TASK and _TASK.status in BENCHMARK_ACTIVE_STATES:
             raise HTTPException(status_code=409, detail="A model benchmark is already active")
-        _TASK = ModelBenchmarkTask(provider, selected, mode)
-        _TASK.start()
+        task = ModelBenchmarkTask(provider, selected, mode, task_id=task_id)
+        task.start()
+        _TASK = task
         return _TASK.progress()
 
 
-def cancel_benchmark() -> dict[str, Any]:
+def cancel_benchmark(task_id: str | None = None) -> dict[str, Any]:
     with _LOCK:
         task = _TASK
+    if task_id and (not task or task.task_id != task_id):
+        # A queued start request may not have reached this process yet.
+        cancel_operation(task_id)
+        return {"task_id": task_id, "status": "cancelled", "completed": 0, "total": 0}
+    if task_id and task and task.status not in BENCHMARK_ACTIVE_STATES:
+        return task.progress()
     if not task or task.status not in BENCHMARK_ACTIVE_STATES:
         raise HTTPException(status_code=409, detail="No active model benchmark")
     task.cancel()
@@ -196,7 +234,11 @@ def _validate_enabled_models(provider: str, models: list[str]) -> None:
     settings = public_settings()
     disabled = set(disabled_models(provider))
     if provider == "api":
-        configured = set(str(model) for model in (settings.get("api") or {}).get("models") or [])
+        api = settings.get("api") or {}
+        configured = set(str(model) for model in api.get("models") or [])
+        non_text = set(api.get("non_text_outputs") or {}) | set(configured_non_text_outputs(inspect_local=True))
+        if any(model.removeprefix("api:") in non_text for model in models):
+            raise HTTPException(400, "评测列表包含仅提供非文本输出的模型，请刷新目录后重选")
         invalid = [model for model in models if model.split(":", 1)[-1] not in configured]
     else:
         invalid = []

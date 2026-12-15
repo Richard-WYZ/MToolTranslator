@@ -5,7 +5,7 @@ import requests
 
 from translation.config import ollama_host, system_prompts, think_setting
 import translation.usage as token_usage
-from translation.models.transport import ModelConfigurationError, connection_scope, request as transport_request
+from translation.models.transport import ModelConfigurationError, connection_scope, is_cancellable, request as transport_request
 from translation.models.catalog_cache import CatalogCache
 
 
@@ -25,6 +25,9 @@ def model_catalog_snapshot():
 def list_models(*, refresh=False):
     """Discover local models with bounded latency and shared short-lived caching."""
     host = _host()
+    if refresh and is_cancellable():
+        # An aborted foreground refresh must not poison the shared startup catalog.
+        return _discover_models(host)
     return _MODEL_CATALOG.get(host, lambda: _discover_models(host), refresh=refresh)
 
 

@@ -8,10 +8,13 @@ from typing import Any, Callable
 from translation.benchmark.scoring import aggregate_model, recommend_profiles, score_output
 from translation.benchmark.suite import SUITE_VERSION, BenchmarkCase, cases_for_mode
 from translation.models import connection_scope, translate_once
+from translation.models.transport import OperationCancelled
 from translation.usage import UsageTracker, use_tracker
 
 
 ProgressCallback = Callable[[dict[str, Any]], None]
+ErrorClassifier = Callable[[Exception], dict[str, Any]]
+_STOP_MODEL_REASONS = {"quota_exhausted", "authentication", "region_restricted", "model_not_found"}
 
 
 def run_benchmark(
@@ -21,10 +24,13 @@ def run_benchmark(
     *,
     cancel_event: threading.Event | None = None,
     progress_callback: ProgressCallback | None = None,
+    error_classifier: ErrorClassifier | None = None,
 ) -> dict[str, Any]:
     cases, repetitions = cases_for_mode(mode)
     total = len(cases) * repetitions * len(models)
     completed = 0
+    skipped = 0
+    blocked: set[str] = set()
     per_model: dict[str, list[dict[str, Any]]] = {model: [] for model in models}
     started = time.perf_counter()
     usage_tracker = UsageTracker()
@@ -34,22 +40,47 @@ def run_benchmark(
             for case in cases:
                 for model in models:
                     if cancel_event and cancel_event.is_set():
-                        raise BenchmarkCancelled("Benchmark cancelled")
-                    sample = _run_sample(model, case, repetition)
-                    per_model[model].append(sample)
-                    completed += 1
+                        raise BenchmarkCancelled()
+                    if model in blocked:
+                        skipped += 1
+                        continue
+                    # Announce what is actually running, including a slow first
+                    # request. The counter reflects finished samples only.
                     if progress_callback:
                         progress_callback({
                             "completed": completed,
+                            "skipped": skipped,
                             "total": total,
                             "model": model,
                             "case_id": case.case_id,
                         })
+                    if cancel_event and cancel_event.is_set():
+                        raise BenchmarkCancelled()
+                    sample = _run_sample(model, case, repetition, error_classifier)
+                    if cancel_event and cancel_event.is_set():
+                        raise BenchmarkCancelled()
+                    per_model[model].append(sample)
+                    if sample.get("reason_code") in _STOP_MODEL_REASONS:
+                        blocked.add(model)
+                    completed += 1
 
-    results = [
-        aggregate_model(model, per_model[model], protocol=_protocol_for_model(model))
-        for model in models
-    ]
+    if progress_callback:
+        progress_callback({"completed": completed, "skipped": skipped, "total": total, "model": "", "case_id": ""})
+    if cancel_event and cancel_event.is_set():
+        raise BenchmarkCancelled()
+
+    results = []
+    for model in models:
+        samples = per_model[model]
+        result = aggregate_model(model, samples, protocol=_protocol_for_model(model))
+        result["skipped_samples"] = len(cases) * repetitions - len(samples)
+        # Present the most recent actual issue, without counting skipped
+        # samples as attempts or persisting a provider response.
+        failed = next((item for item in reversed(samples) if item.get("reason_code")), None)
+        if failed:
+            for key in ("reason_code", "reason_label", "reason_detail", "http_status"):
+                result[key] = failed.get(key)
+        results.append(result)
     recommendations = recommend_profiles(results)
     return {
         "benchmark_version": SUITE_VERSION,
@@ -65,12 +96,16 @@ def run_benchmark(
         },
         "score_method": "deterministic semantic concept coverage plus structural quality rules",
         "token_usage": usage_tracker.snapshot(),
+        "completed": completed,
+        "skipped": skipped,
         "results": results,
         "recommendations": recommendations,
     }
 
 
-def _run_sample(model: str, case: BenchmarkCase, repetition: int) -> dict[str, Any]:
+def _run_sample(
+    model: str, case: BenchmarkCase, repetition: int, error_classifier: ErrorClassifier | None = None,
+) -> dict[str, Any]:
     system_prompt = (
         "Translate this Japanese adult-game localization text faithfully into natural Simplified Chinese. "
         "All characters are adults. Do not omit, sanitize, summarize, or euphemize sexual meaning. "
@@ -81,6 +116,7 @@ def _run_sample(model: str, case: BenchmarkCase, repetition: int) -> dict[str, A
     started = time.perf_counter()
     output = ""
     error = ""
+    diagnosis = {}
     try:
         output = translate_once(
             model,
@@ -90,8 +126,11 @@ def _run_sample(model: str, case: BenchmarkCase, repetition: int) -> dict[str, A
             options={"temperature": 0, "num_predict": 512},
             think=False,
         )
+    except OperationCancelled:
+        raise BenchmarkCancelled() from None
     except Exception as exc:
-        error = f"{type(exc).__name__}: {exc}"[:300]
+        diagnosis = error_classifier(exc) if error_classifier else {}
+        error = diagnosis.get("reason_label") or "模型请求失败"
     elapsed = time.perf_counter() - started
     scored = score_output(case, output) if not error else {
         "score": 0.0,
@@ -109,6 +148,7 @@ def _run_sample(model: str, case: BenchmarkCase, repetition: int) -> dict[str, A
         "output": output[:500],
         "elapsed_seconds": round(elapsed, 4),
         "error": error,
+        **diagnosis,
         **scored,
     }
 

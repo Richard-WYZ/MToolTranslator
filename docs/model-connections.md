@@ -12,6 +12,14 @@
 
 常用预设包括 OpenAI、Anthropic、Gemini、DeepSeek、阿里云百炼、硅基流动、Kimi、智谱和 Ollama Cloud。调用前在翻译页核对模型和提供商。目录读取成功只代表可列出模型，模型管理中可以单独测试推理。测试、翻译和多轮复核可能按服务商规则计费。
 
+### 测试与排错
+
+打开 **设置 → 模型管理与测试**。点击单个模型旁的“测试可用性”，或在列表上方批量测试已勾选的模型。测试期间可搜索、筛选或停止。已经完成的结果会保留，尚未测试和被中断的模型保留上次记录。服务商可能对已接收的请求计费。
+
+- 在搜索框输入模型名、错误原因或 HTTP 状态码。选择“普通测试失败”或“成人测试未通过”后，可只重测当前结果中已启用的失败项。
+- 同为 HTTP 429，若上游明确提示额度用尽，请先检查账号余额与用量上限。临时限流可以稍后再试。HTTP 404 可能来自模型 ID 或上游接口路径，请检查两者。
+- 目录明确标注仅输出视频、图片、音频或向量的模型会单独列出，自动跳过文字翻译与测试。
+
 ### 升级时保留配置
 
 关闭旧版后，在原目录中替换 `MToolTranslator.exe`。保留 `.env`、`.checkpoints`、`tmp_uploads` 和其他运行时文件。升级后可在“设置”中查看当前连接，刷新目录并测试指定模型。
@@ -29,6 +37,17 @@
   Responses and Anthropic Messages endpoints. Enter a model ID to bypass
   discovery. Leave it blank to fetch the model list first. A listed model
   can still require authorization or incur charges during inference.
+
+### Testing and troubleshooting
+
+Open model management in Settings to test a single model or the checked
+models. You can stop an active request and the rest of its queue. Completed
+results are retained. The provider may still charge for requests it received.
+
+Search by model, reason or HTTP status. Filter failed tests to retry only
+the enabled matches. Explicit quota errors and temporary rate limits are
+reported separately. Models that explicitly advertise only non-text output
+are skipped for translation and testing.
 
 ### Updating a portable installation
 

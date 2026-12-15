@@ -69,6 +69,7 @@ class TranslateRequest(BaseModel):
 
 class SettingsUpdateRequest(BaseModel):
     provider: str
+    api_non_text_outputs: Optional[Dict[str, List[str]]] = None
     api_protocol_mode: Optional[str] = None
     api_model_endpoints: Optional[Dict[str, List[str]]] = None
     api_profile_id: Optional[str] = None
@@ -90,6 +91,7 @@ class SettingsUpdateRequest(BaseModel):
 
 class SettingsConnectionTestRequest(BaseModel):
     provider: str
+    operation_id: Optional[str] = Field(default=None, pattern=r"^[0-9a-fA-F]{32}$")
     model: Optional[str] = None
     test_kind: Literal["basic", "adult"] = "basic"
     protocol: Literal["auto", "chat_completions", "messages", "responses"] = "auto"
@@ -101,6 +103,7 @@ class SettingsProviderActivateRequest(BaseModel):
 
 class SettingsModelDiscoveryRequest(BaseModel):
     provider: str
+    operation_id: Optional[str] = Field(default=None, pattern=r"^[0-9a-fA-F]{32}$")
 
 
 class SettingsBenchmarkStartRequest(BaseModel):

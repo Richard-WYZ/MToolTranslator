@@ -297,8 +297,9 @@ def test_ui_v2_removes_misleading_controls_and_exposes_workspaces():
     assert "api_protocol_mode" in script
     assert "markSettingsDirty(false)" in script
     assert "availability-badge" in script
-    assert "NSFW 可用" in script
-    assert "NSFW 上次测试" in script
+    assert "modelStatusBadge(adult, adultStage, true)" in script
+    assert 'id="btn-stop-model-tests"' in html and 'id="settings-model-filter"' in html
+    assert "modelTestTime(adult)" in script
     assert "model_test_statuses" in script
     model_testing_script = (root / "ui" / "static" / "js" / "model-testing.js").read_text(encoding="utf-8")
     assert 'protocol: "auto"' in model_testing_script
