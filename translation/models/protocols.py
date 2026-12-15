@@ -3,35 +3,10 @@ from __future__ import annotations
 
 import json
 from typing import Any
-from urllib.parse import urlsplit
 
-
-SUPPORTED_PROTOCOLS = ("chat_completions", "messages", "responses")
-KNOWN_ENDPOINT_SUFFIXES = ("/chat/completions", "/messages", "/responses", "/models")
-
-
-def normalize_protocol(value: Any) -> str:
-    rendered = str(value or "").strip().lower().replace("-", "_")
-    aliases = {
-        "chat": "chat_completions", "chat/completions": "chat_completions",
-        "openai": "chat_completions", "anthropic": "messages", "response": "responses",
-        "openai_response": "responses",
-    }
-    path = urlsplit(rendered).path.rstrip("/")
-    for suffix, protocol in (("/chat/completions", "chat_completions"), ("/messages", "messages"), ("/responses", "responses")):
-        if path.endswith(suffix):
-            return protocol
-    return aliases.get(rendered, rendered)
-
-
-def normalize_endpoint_types(value: Any) -> list[str]:
-    """Accept only supported text endpoints explicitly advertised by a catalog."""
-    if not isinstance(value, (list, tuple)):
-        return []
-    return list(dict.fromkeys(
-        protocol for item in value if isinstance(item, str)
-        and (protocol := normalize_protocol(item)) in SUPPORTED_PROTOCOLS
-    ))
+from translation.endpoint_types import (
+    KNOWN_ENDPOINT_SUFFIXES, SUPPORTED_PROTOCOLS, normalize_endpoint_types, normalize_protocol,
+)
 
 
 def catalog_endpoint_types(item: Any) -> list[str]:
