@@ -69,6 +69,11 @@ def test_single_model_profile_disables_cross_model_routes():
     model, config, summary = resolve_execution_profile("single_model", "api:test-model")
 
     assert model == "api:test-model"
+    assert config["json_batch_size"] == 20
+    assert config["max_batch_chars"] == 1600
+    assert config["api_event_driven_enabled"] and config["api_adaptive_concurrency_enabled"]
+    assert config["api_merge_small_batches"] and config["mtool_aligned_lines_enabled"]
+    assert 1 <= config["api_concurrency"] <= 4
     assert config["api_model_routing_enabled"] is False
     assert config["api_sensitive_routing_enabled"] is False
     assert config["api_fast_model"] == ""
@@ -144,8 +149,24 @@ def test_preflight_reports_real_file_counts(monkeypatch, tmp_path: Path):
     payload = response.json()
     assert payload["file"]["total_entries"] == 3
     assert payload["file"]["model_bound_entries"] >= 1
+    assert payload["checkpoint"]["found"] is False
+    assert payload["checkpoint"]["reuse_status"] == "none"
+    assert not any("重新校验" in warning for warning in payload["warnings"])
     assert payload["profile"]["primary_model"] == QUALITY_PRIMARY_MODEL
     assert payload["effective_batch"]["concurrency"] == 10
+
+
+def test_preflight_counts_reusable_lines_only_once(tmp_path: Path):
+    from translation.analysis import classify_mtool_file
+
+    path = tmp_path / "ManualTransFile.json"
+    body = "どこに行くの？"
+    wrapped = f'表示テキスト = "{body}"'
+    path.write_text(json.dumps({body: "", wrapped: "", "": ""}, ensure_ascii=False), encoding="utf-8")
+    analysis = classify_mtool_file(path)
+    assert analysis["classes"]["composed"] == 1
+    assert sum(n for key, n in analysis["classes"].items() if key.endswith("_model")) == 1
+    assert analysis["unique"] == analysis["nonempty"] == 2
 
 
 def test_preflight_marks_different_checkpoint_model_for_revalidation(monkeypatch, tmp_path: Path):
@@ -307,6 +328,11 @@ def test_ui_v2_removes_misleading_controls_and_exposes_workspaces():
     assert "/rollback" in script
     assert "/export/status" in script
     assert "/history/session?file_path=" in script
+    assert "&trashed_only=true" in script
+    assert "/history/session/trash" in script and "/history/session/restore" in script
+    assert "/history/session/rebuild" in script and "/history/session/relink" in script
+    assert 'id="history-purge"' in html and 'id="btn-history-undo"' in html
+    assert "/settings/quick-connect" in script and "/settings/login/finish" in script
     assert 'id="btn-clear-history"' not in html
     assert 'id="history-search"' in html
     assert 'id="history-status-filter"' in html

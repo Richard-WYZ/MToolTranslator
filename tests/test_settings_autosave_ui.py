@@ -99,6 +99,22 @@ def run_ui(script: str) -> None:
     assert result.returncode == 0, result.stdout + result.stderr
 
 
+def test_failed_discovery_keeps_the_saved_catalog_and_local_provider_hides_api_controls():
+    run_ui(r'''
+context.API.post = async () => ({ok: true, models: []});
+await context.connectSettingsProvider();
+assert.equal(puts.length, 0);
+assert.equal(nodes["settings-default-model"].value, "api:model-a");
+assert.equal(context.currentModelCatalog().length, 2);
+assert.match(nodes["settings-connect-note"].textContent, /保留原目录/);
+change("settings-provider", "ollama");
+assert.equal(nodes["settings-key-field"].hidden, true);
+assert.equal(nodes["settings-advanced"].hidden, true);
+assert.equal(nodes["settings-ollama-field"].hidden, false);
+assert.equal(nodes["btn-settings-save"].hidden, true);
+''')
+
+
 def test_ordinary_edits_autosave_without_sending_or_erasing_key_drafts():
     run_ui(r'''
 input("settings-api-key", "unconfirmed-test-key");

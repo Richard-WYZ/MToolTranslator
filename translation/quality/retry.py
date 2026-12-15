@@ -18,6 +18,7 @@ from translation.config import (
     fallback_prompt_names,
     system_prompts,
 )
+from translation.protection.runtime import VARIABLE_RE
 from translation.quality.refusal import is_unusable_model_output
 
 
@@ -28,7 +29,7 @@ EnglishResidueFunc = Callable[..., list[str]]
 
 # Bump when chunk boundaries or fallback budget semantics change; checkpoint
 # fingerprints use this to avoid reusing output produced by an older policy.
-RETRY_POLICY_VERSION = "quality-retry-v2"
+RETRY_POLICY_VERSION = "quality-retry-v3-control-spans"
 
 
 def _supports_keyword(func: Callable[..., Any], keyword: str) -> bool:
@@ -94,7 +95,7 @@ class RetryBudget:
 # Runtime/control placeholders are indivisible. This deliberately covers the
 # common forms without making the quality policy depend on one game's syntax.
 _PROTECTED_TOKEN_RE = re.compile(
-    r"(?:__[A-Za-z][A-Za-z0-9_]*__|"
+    rf"(?:{VARIABLE_RE.pattern}|__[A-Za-z][A-Za-z0-9_]*__|"
     r"\$[A-Za-z_][A-Za-z0-9_]*|"
     r"%[A-Za-z_][A-Za-z0-9_]*%|%\d+|"
     r"\{\{?[^{}\n]+\}?\}|"

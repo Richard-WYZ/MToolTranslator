@@ -4,28 +4,42 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
+from translation.analysis.composition import build_mtool_composition_plan
 from translation.batching import prepare_model_candidate
 from translation.classification import deterministic_translation, label_variant_groups, looks_like_short_label
 from translation.input import is_mtool_items, load_json_items, source_text
 from translation.terminology import Glossary
 
 
-def classify_mtool_file(file_path: str | Path, glossary: Glossary | None = None) -> dict[str, Any]:
-    """Classify MTool JSON entries before model translation."""
+def _profile_sources(
+    file_path: str | Path, glossary: Glossary | None,
+) -> tuple[list[str], bool, set[int]]:
+    """Use the same reusable parents for preflight, sampling and model benchmarks."""
     items = load_json_items(str(file_path))
     mtool = is_mtool_items(items)
     texts = [source_text(key, value, mtool=mtool) for key, value in items]
     if glossary is not None:
         glossary.preseed_from_sources(texts)
-    if glossary is not None:
-        glossary.preseed_from_sources(texts)
-    nonempty = [text for text in texts if text.strip()]
+    if not mtool:
+        return texts, False, set()
+    plan = build_mtool_composition_plan(items, context_max_chars=0, context_max_per_item=0)
+    return texts, True, set(plan.entries)
+
+
+def classify_mtool_file(file_path: str | Path, glossary: Glossary | None = None) -> dict[str, Any]:
+    """Classify MTool JSON entries before model translation."""
+    texts, mtool, reused = _profile_sources(file_path, glossary)
     classes = Counter()
     lengths: list[int] = []
     model_bound_texts: list[str] = []
 
-    for text in nonempty:
+    for index, text in enumerate(texts):
+        if not text.strip():
+            continue
         lengths.append(len(text))
+        if index in reused:
+            classes["composed"] += 1
+            continue
         if deterministic_translation(text, glossary=glossary):
             classes["deterministic"] += 1
             continue
@@ -41,9 +55,9 @@ def classify_mtool_file(file_path: str | Path, glossary: Glossary | None = None)
     return {
         "file": str(file_path),
         "mtool": mtool,
-        "total_items": len(items),
-        "nonempty": len(nonempty),
-        "unique": len(set(nonempty)),
+        "total_items": len(texts),
+        "nonempty": len(lengths),
+        "unique": len(lengths) if mtool else len({text for text in texts if text.strip()}),
         "classes": dict(classes),
         "label_variants": label_variant_summary(label_variant_groups(model_bound_texts)),
         "model_bound_avg_length": round(sum(model_bound_lengths) / len(model_bound_lengths), 2) if model_bound_lengths else 0,
@@ -54,20 +68,10 @@ def classify_mtool_file(file_path: str | Path, glossary: Glossary | None = None)
 
 def collect_model_bound_texts(file_path: str | Path, glossary: Glossary | None = None, limit: int = 0) -> list[str]:
     """Return source texts that require model translation."""
-    items = load_json_items(str(file_path))
-    mtool = is_mtool_items(items)
-    if glossary is not None:
-        glossary.preseed_from_sources(
-            [source_text(key, value, mtool=mtool) for key, value in items]
-        )
-    if glossary is not None:
-        glossary.preseed_from_sources(
-            [source_text(key, value, mtool=mtool) for key, value in items]
-        )
+    sources, _, reused = _profile_sources(file_path, glossary)
     texts: list[str] = []
-    for key, value in items:
-        source = source_text(key, value, mtool=mtool)
-        if not source.strip():
+    for index, source in enumerate(sources):
+        if index in reused or not source.strip():
             continue
         if deterministic_translation(source, glossary=glossary):
             continue
@@ -88,23 +92,13 @@ def collect_model_candidates(
     candidate_filter: str = "all",
 ) -> list[dict[str, Any]]:
     """Collect protected model-bound candidates for batch profiling."""
-    items = load_json_items(str(file_path))
-    mtool = is_mtool_items(items)
-    if glossary is not None:
-        glossary.preseed_from_sources(
-            [source_text(key, value, mtool=mtool) for key, value in items]
-        )
-    if glossary is not None:
-        glossary.preseed_from_sources(
-            [source_text(key, value, mtool=mtool) for key, value in items]
-        )
+    sources, _, reused = _profile_sources(file_path, glossary)
     candidates: list[dict[str, Any]] = []
     total_chars = 0
     skipped_model_candidates = 0
 
-    for idx, (key, value) in enumerate(items):
-        source = source_text(key, value, mtool=mtool)
-        if not source.strip() or deterministic_translation(source, glossary=glossary):
+    for idx, source in enumerate(sources):
+        if idx in reused or not source.strip() or deterministic_translation(source, glossary=glossary):
             continue
         short_label = looks_like_short_label(source)
         if not candidate_filter_matches(short_label, candidate_filter):

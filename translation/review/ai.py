@@ -37,6 +37,8 @@ from translation.quality import (
 )
 from translation.quality.status import HARD_REVIEW_ISSUE_TYPES
 from translation.review import write_review_report
+from translation.review.retry import LOCAL_REPAIR_MODEL, retry_candidates
+from translation.models.router import connection_identity
 from translation.terminology import Glossary
 
 
@@ -46,9 +48,12 @@ AI_REVIEW_TERMINAL_STATUSES = {"completed", "cancelled", "error"}
 NON_WAIVABLE_ISSUE_TYPES = set(HARD_REVIEW_ISSUE_TYPES) | {
     "line_break_preservation",
     "numeric_value_preservation",
+    "numeric_preservation",
     "symbol_preservation",
     "term_preservation",
     "marker_loss",
+    "marker_lost",
+    "version_marker_lost",
     "unsupported_context",
 }
 PRIMARY_RETRY_ISSUE_TYPES = NON_WAIVABLE_ISSUE_TYPES | {"english_residue"}
@@ -96,7 +101,7 @@ def load_ai_review_store(file_path: str) -> dict[str, Any]:
 def save_ai_review_store(file_path: str, payload: dict[str, Any]) -> None:
     path = Path(ai_review_store_path(file_path))
     path.parent.mkdir(parents=True, exist_ok=True)
-    rendered = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+    rendered = json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n"
     temp_path: Path | None = None
     try:
         with tempfile.NamedTemporaryFile(
@@ -132,6 +137,8 @@ def latest_ai_review_by_row(file_path: str) -> dict[int, dict[str, Any]]:
             row_status = "" if session.get("rolled_back_at") else record.get("result", "")
             latest[row] = {
                 "task_id": session.get("task_id", ""),
+                "quick_retry": bool((session.get("request") or {}).get("quick_retry")),
+                "message": str(record.get("message") or "") if row_status == "unresolved" else "",
                 "status": row_status,
                 "decision": record.get("decision", ""),
                 "review_model": record.get("review_model", session.get("models", {}).get("review", "")),
@@ -156,6 +163,8 @@ def begin_ai_review_session(
     items: list[dict[str, Any]],
     auto_apply: bool,
     auto_retry: bool = True,
+    quick_retry: bool = False,
+    reclassification_records: list[dict[str, Any]] | None = None,
 ) -> None:
     store = load_ai_review_store(file_path)
     sessions = store.setdefault("sessions", [])
@@ -166,11 +175,15 @@ def begin_ai_review_session(
     session.update({
         "version": AI_REVIEW_VERSION,
         "status": "preparing",
+        "error": "",
         "models": models.as_dict(),
         "request": {
             "items": items,
+            "connections": {model: connection_identity(model) for model in set(models.as_dict().values()) if model},
             "auto_apply": bool(auto_apply),
             "auto_retry": bool(auto_retry),
+            "quick_retry": quick_retry,
+            "reclassification_records": reclassification_records or [],
         },
         "retry": {
             "enabled": bool(auto_retry),
@@ -232,28 +245,31 @@ def build_deterministic_reclassification_records(
     current_texts: list[str],
     checkpoint_entries: dict[Any, Any],
     glossary: Glossary | None = None,
+    rows: Iterable[int] | None = None,
 ) -> list[dict[str, Any]]:
     """Build rollback-safe repairs for outputs made stale by newer deterministic rules."""
     records: list[dict[str, Any]] = []
-    for row, source in enumerate(source_texts):
+    for row in range(len(source_texts)) if rows is None else rows:
+        if not 0 <= row < len(source_texts):
+            continue
+        source = source_texts[row]
         current = current_texts[row] if row < len(current_texts) else source
+        cp_entry = checkpoint_entries.get(f"{row}_0", checkpoint_entries.get((row, 0), {}))
+        if not isinstance(cp_entry, dict):
+            cp_entry = {}
+        if checkpoint.manual_review_matches(cp_entry, source):
+            continue
         deterministic = deterministic_translation(source, glossary=glossary)
         deterministic_quality_repair = False
         if not deterministic:
             repaired = apply_source_conditioned_fixes(source, current)
-            repair_issues = translation_issues(
-                source,
-                repaired,
-                short_label=looks_like_short_label(source),
-            )
-            if repaired != current and not repair_issues:
+            if repaired != current and not translation_issues(
+                source, repaired, short_label=looks_like_short_label(source),
+            ):
                 deterministic = repaired
                 deterministic_quality_repair = True
         if not deterministic:
             continue
-        cp_entry = checkpoint_entries.get(f"{row}_0", checkpoint_entries.get((row, 0), {}))
-        if not isinstance(cp_entry, dict):
-            cp_entry = {}
         expected_status = status_for_output(source, deterministic)
         before_issues = list(cp_entry.get("issues", []) or [])
         already_current = (
@@ -311,6 +327,7 @@ def run_ai_review(
     translator: TranslateFunc | None = None,
     auto_apply: bool = True,
     auto_retry: bool = False,
+    quick_retry: bool = False,
     reclassification_records: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     translator = translator or _translate
@@ -335,6 +352,12 @@ def run_ai_review(
     })
 
     work = _load_session_work(file_path, task_id)
+    if quick_retry:
+        return _run_quick_retry(
+            task_id=task_id, file_path=file_path, output_path=output_path,
+            items=prepared, models=models, translator=translator, cancelled=cancelled,
+            progress=progress, work=work,
+        )
     primary_results = _decode_result_map(work.get("primary", {})) if work.get("primary_complete") else {}
     if not work.get("primary_complete"):
         primary_results = _run_primary_batches(
@@ -561,6 +584,46 @@ def run_ai_review(
     }
 
 
+def _run_quick_retry(
+    *, task_id: str, file_path: str, output_path: str, items: list[dict[str, Any]],
+    models: AIReviewModels, translator: TranslateFunc, cancelled: CancelFunc,
+    progress: ProgressFunc, work: dict[str, Any],
+) -> dict[str, Any]:
+    """Reuse review admission, conflict detection, cancellation and undo for targeted retries."""
+    total = len(items)
+    results = _decode_result_map(work.get("primary", {}))
+    if not work.get("primary_complete"):
+        results = retry_candidates(
+            items, model=models.review, translator=translator,
+            check_cancelled=lambda: _raise_if_cancelled(cancelled),
+            restore=_restore_candidate, validate=_validate_translation, make_batches=_make_batches,
+            progress=lambda count: progress({
+                "status": "reviewing", "phase": "reviewing", "current": count, "total": total,
+            }),
+            save=lambda values, complete: _save_session_work(
+                file_path, task_id, primary=values, primary_complete=complete,
+            ),
+            previous=results,
+        )
+    _raise_if_cancelled(cancelled)
+    records = []
+    for item in items:
+        result = results.get(item["row"], {})
+        record = _resolve_record(item, result, {
+            "choice": "candidate" if result.get("decision") == "revise" else "unresolved",
+            "error": result.get("error", ""),
+        })
+        records.append(record)
+    progress({"status": "applying", "phase": "applying", "current": total, "total": total})
+    applied = apply_ai_review_records(
+        task_id=task_id, file_path=file_path, output_path=output_path, records=records, models=models,
+    )
+    counts = _record_counts(records)
+    counts["applied"] = applied
+    counts["local"] = sum(1 for record in records if record.get("applied") and record["review_model"] == LOCAL_REPAIR_MODEL)
+    return {"total": total, "counts": counts, "records": records, "retry_rounds": 1}
+
+
 def _persist_retry_metadata(
     *,
     file_path: str,
@@ -603,11 +666,17 @@ def apply_ai_review_records(
         raise RuntimeError("Cannot apply AI review because source/output keys or key order changed")
 
     progress_records: list[dict[str, Any]] = []
+    checkpoint_entries = checkpoint.load_checkpoint(file_path, share_model_configuration=True).get("entries", {})
     applied = 0
     for record in records:
         if record.get("result") not in {"fixed", "confirmed", "reclassified"}:
             continue
         row = int(record["row"])
+        if (row < 0 or row >= len(source_items) or source_items[row][0] != record.get("source")
+                or checkpoint.manual_review_matches(checkpoint_entries.get(f"{row}_0"), source_items[row][0])):
+            record["result"] = "conflict"
+            record["message"] = "原文或人工编辑已变化，跳过写入"
+            continue
         current_output = str(output_items[row][1])
         after = str(record.get("after", ""))
         if current_output == after:
@@ -620,18 +689,18 @@ def apply_ai_review_records(
             continue
         key, _ = output_items[row]
         output_items[row] = (key, after)
-        deterministic_record = bool(record.get("deterministic_reclassification"))
-        recorded_model = "deterministic:classification" if deterministic_record else str(record.get("review_model", models.review))
+        recorded_model = str(record.get("review_model") or models.review)
+        deterministic_record = recorded_model.startswith("deterministic:")
         recorded_configuration = (
             {
-                "review": {"provider": "deterministic", "model": "classification"},
-                "verifier": {"provider": "deterministic", "model": "classification"},
+                "review": {"provider": "deterministic", "model": recorded_model.partition(":")[2]},
+                "verifier": {} if recorded_model == LOCAL_REPAIR_MODEL else {"provider": "deterministic", "model": "classification"},
                 "ai_review_version": AI_REVIEW_VERSION,
             }
             if deterministic_record
             else {
                 "review": model_configuration(str(record.get("review_model", models.review))),
-                "verifier": model_configuration(str(record.get("verifier_model", models.verifier))),
+                "verifier": model_configuration(str(record.get("verifier_model", models.verifier))) if models.verifier else {},
                 "ai_review_version": AI_REVIEW_VERSION,
             }
         )
@@ -660,12 +729,13 @@ def apply_ai_review_records(
             file_path=file_path,
             source_items=source_items,
             output_items=output_items,
-            progress_records=progress_records,
+            progress_records=progress_records, entries=checkpoint_entries,
         )
-        _atomic_write_json_items(output_path, output_items)
-        checkpoint.save_progress_many(file_path, progress_records)
-        write_review_report(file_path, output_path)
-        audited_entries = checkpoint.load_checkpoint(file_path).get("entries", {})
+        checkpoint.commit_progress_batch(
+            file_path, progress_records, write_output=lambda: _atomic_write_json_items(output_path, output_items),
+        )
+        write_review_report(file_path, output_path, audited_rows={int(item["row"]) for item in progress_records})
+        audited_entries = checkpoint.load_checkpoint(file_path, share_model_configuration=True).get("entries", {})
         for record in records:
             if not record.get("applied"):
                 continue
@@ -699,6 +769,9 @@ def rollback_ai_review_session(file_path: str, task_id: str, output_path: str) -
 
     output_items = load_json_items(output_path)
     source_items = load_json_items(file_path)
+    if [key for key, _ in output_items] != [key for key, _ in source_items]:
+        raise RuntimeError("原文与译文的条目或顺序已变化，已停止撤销")
+    entries = checkpoint.load_checkpoint(file_path, share_model_configuration=True).get("entries", {})
     restored_records: list[dict[str, Any]] = []
     restored = 0
     skipped = 0
@@ -709,7 +782,10 @@ def rollback_ai_review_session(file_path: str, task_id: str, output_path: str) -
         if row < 0 or row >= len(output_items):
             skipped += 1
             continue
-        if str(output_items[row][1]) != str(record.get("after", "")):
+        if (str(output_items[row][1]) != str(record.get("after", ""))
+                or source_items[row][0] != record.get("source")
+                or entries.get(f"{row}_0", {}).get("ai_review_task_id", task_id) != task_id
+                or checkpoint.manual_review_matches(entries.get(f"{row}_0"), source_items[row][0])):
             skipped += 1
             continue
         key, _ = output_items[row]
@@ -734,11 +810,12 @@ def rollback_ai_review_session(file_path: str, task_id: str, output_path: str) -
             file_path=file_path,
             source_items=source_items,
             output_items=output_items,
-            progress_records=restored_records,
+            progress_records=restored_records, entries=entries,
         )
-        _atomic_write_json_items(output_path, output_items)
-        checkpoint.save_progress_many(file_path, restored_records)
-        write_review_report(file_path, output_path)
+        checkpoint.commit_progress_batch(
+            file_path, restored_records, write_output=lambda: _atomic_write_json_items(output_path, output_items),
+        )
+        write_review_report(file_path, output_path, audited_rows={int(item["row"]) for item in restored_records})
     session["rolled_back_at"] = _now()
     session["rollback_restored"] = restored
     session["rollback_skipped"] = skipped
@@ -752,44 +829,35 @@ def _append_recomposed_parent_records(
     source_items: list[tuple[Any, Any]],
     output_items: list[tuple[Any, Any]],
     progress_records: list[dict[str, Any]],
+    entries: dict[str, Any],
 ) -> None:
-    """Rebuild derived multiline parents after reviewed leaf values change."""
-    plan = build_mtool_composition_plan(source_items)
+    """Only refresh tracked compositions. Imported or edited parents are independent."""
+    composed = {
+        int(entry["row"]): entry for entry in entries.values()
+        if entry.get("entry_classification") == "composed_multiline" and "row" in entry
+    }
+    if not composed:
+        return
+    plan = build_mtool_composition_plan(source_items, context_max_chars=0, context_max_per_item=0)
+    edited = {int(record["row"]): record for record in progress_records}
+    plan.entries = {
+        row: entry for row, entry in plan.entries.items()
+        if row in composed and row not in edited and not edited.keys().isdisjoint(entry.dependency_indexes)
+        and composed[row].get("original") == entry.source
+        and composed[row].get("translated") == output_items[row][1]
+        and not checkpoint.manual_review_matches(composed[row], entry.source)
+    }
     if not plan.entries:
         return
-
-    checkpoint_entries = checkpoint.load_progress(file_path)
-    for record in progress_records:
-        checkpoint_entries[(int(record["row"]), int(record.get("col", 0)))] = {
-            "status": str(record.get("status", "translated")),
-        }
-    directly_reviewed_rows = {int(record["row"]) for record in progress_records}
-    reviewed_values = {row: output_items[row] for row in directly_reviewed_rows}
-
-    composition_records: list[dict[str, Any]] = []
-
-    def buffer_record(_file_path: str, records: list[dict[str, Any]], **record: Any) -> None:
-        records.append(record)
-
+    dependencies = {
+        (row, 0): edited.get(row) or entries.get(f"{row}_0", {})
+        for parent in plan.entries.values() for row in parent.dependency_indexes
+    }
     apply_mtool_compositions(
-        plan,
-        translated_items=output_items,
-        checkpoint_entries=checkpoint_entries,
-        file_path=file_path,
-        progress_records=composition_records,
-        processed_targets=0,
-        total_targets=0,
-        progress_callback=None,
-        save_record=buffer_record,
-        mark_dirty=lambda: None,
-        emit_progress=lambda *args, **kwargs: None,
-        progress_status=lambda status: status,
-    )
-    for row, value in reviewed_values.items():
-        output_items[row] = value
-    progress_records.extend(
-        record for record in composition_records
-        if int(record["row"]) not in directly_reviewed_rows
+        plan, translated_items=output_items, checkpoint_entries=dependencies, file_path=file_path,
+        progress_records=progress_records, processed_targets=0, total_targets=0, progress_callback=None,
+        save_record=checkpoint.save_or_buffer_progress, mark_dirty=lambda: None,
+        emit_progress=lambda *args, **kwargs: None, progress_status=lambda status: status,
     )
 
 
@@ -1491,6 +1559,11 @@ def _persist_session(
     })
     if existing is None:
         sessions.append(session)
+    elif (session.get("request") or {}).get("quick_retry") and status == "completed":
+        # Final records contain the full undo log. Keep request flags for history,
+        # discard the duplicated request/answer text only after a successful apply.
+        session["request"].pop("items", None)
+        session.pop("work", None)
     save_ai_review_store(file_path, store)
 
 

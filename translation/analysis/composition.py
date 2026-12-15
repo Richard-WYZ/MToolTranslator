@@ -6,9 +6,17 @@ import re
 from dataclasses import dataclass
 from typing import Any, Callable
 
-from translation.quality import apply_source_conditioned_fixes, translation_issues, status_for_output
+from translation.checkpoint import manual_review_matches
+from translation.classification import has_source_japanese
+from translation.protection.layout import split_message_wrapper
+from translation.quality import (
+    apply_source_conditioned_fixes,
+    exact_nonlinguistic_translation,
+    status_for_output,
+    translation_issues,
+)
 
-COMPOSITION_VERSION = "mtool-line-dependencies-v7-complete-sentences"
+COMPOSITION_VERSION = "mtool-line-dependencies-v8-message-wrappers"
 _LINE_BREAK_RE = re.compile(r"(\r\n|\r|\n)")
 _LAYOUT_WHITESPACE = " \t\u3000"
 
@@ -59,16 +67,7 @@ class MToolCompositionPlan:
     def repair_parent_for_child(self, index: int) -> CompositionEntry | None:
         """Select the smallest deterministic multiline parent containing a child."""
         cached_parent = self.canonical_parent_by_child.get(index)
-        if cached_parent is not None:
-            return self.entries.get(cached_parent)
-        candidates = [
-            entry
-            for entry in self.entries.values()
-            if index in entry.dependency_indexes
-        ]
-        if not candidates:
-            return None
-        return min(candidates, key=lambda entry: (len(entry.source), entry.parent_index))
+        return self.entries.get(cached_parent) if cached_parent is not None else None
 
     @staticmethod
     def extract_child_translations(
@@ -107,7 +106,7 @@ def build_mtool_composition_plan(
     context_max_chars: int = 1200,
     context_max_per_item: int = 2,
 ) -> MToolCompositionPlan:
-    """Build safe single-line dependencies for exactly recomposable multiline keys."""
+    """Find standalone translations that can be reused without changing layout."""
     sources = [str(key) for key, _value in items]
     standalone_by_normalized: dict[str, list[int]] = {}
     for index, source in enumerate(sources):
@@ -127,7 +126,7 @@ def build_mtool_composition_plan(
         # that parent as one model item instead of deriving it from leaf lines.
         source_lines = _LINE_BREAK_RE.split(source)[::2]
         if any(
-            _requires_joint_translation(left, right)
+            requires_joint_translation(left, right)
             for left, right in zip(source_lines, source_lines[1:])
         ):
             continue
@@ -209,6 +208,34 @@ def build_mtool_composition_plan(
             key=lambda entry: (len(entry.source), entry.parent_index),
         )
         canonical_parent_by_child[child_index] = selected.parent_index
+
+    # A field or an edge-quoted copy contains no additional scene context.
+    # Attach it after indexing real multiline parents so it can never replace
+    # one as repair context. Keep the graph one level deep, even when a quoted
+    # copy itself occurs in another multiline entry.
+    for index, source in enumerate(sources):
+        if index in canonical_parent_by_child:
+            continue
+        wrapper = split_message_wrapper(source)
+        if wrapper is None:
+            continue
+        prefix, body, suffix = wrapper
+        matches = standalone_by_normalized.get(body, ())
+        if (
+            len(matches) != 1
+            or not has_source_japanese(body)
+            or split_message_wrapper(body) is not None
+            or exact_nonlinguistic_translation(source)
+            or exact_nonlinguistic_translation(body)
+        ):
+            continue
+        child = matches[0]
+        entries[index] = CompositionEntry(
+            parent_index=index,
+            source=source,
+            pieces=(CompositionPiece(child_index=child, prefix=prefix, suffix=suffix),),
+            dependency_indexes=(child,),
+        )
     return MToolCompositionPlan(
         entries=entries,
         contexts_by_child=contexts_by_child,
@@ -234,9 +261,16 @@ def apply_mtool_compositions(
     """Recompose ready parents from final child outputs and record dependency hashes."""
     for parent_index, entry in plan.entries.items():
         existing_parent = checkpoint_entries.get((parent_index, 0))
+        if manual_review_matches(existing_parent, entry.source):
+            # The batch collector already restored this user-edited parent.
+            # Rebuilding from its children would discard the independent edit.
+            continue
         if (
             existing_parent
             and str(existing_parent.get("status", "")) == "preserved"
+            and existing_parent.get("original", entry.source) == entry.source
+            and existing_parent.get("entry_classification") != "composed_multiline"
+            and _has_line_break(entry.source)
         ):
             # Non-linguistic multiline fragments may coincidentally share
             # standalone lines with other keys. Their preserved state wins.
@@ -273,10 +307,9 @@ def apply_mtool_compositions(
                 + child_translation.strip(_LAYOUT_WHITESPACE)
                 + piece.suffix
             )
-        translated = apply_source_conditioned_fixes(
-            entry.source,
-            "".join(output_parts),
-        )
+        translated = "".join(output_parts)
+        if _has_line_break(entry.source):
+            translated = apply_source_conditioned_fixes(entry.source, translated)
 
         review_required_rows = [
             dependency["row"]
@@ -297,7 +330,6 @@ def apply_mtool_compositions(
                     "dependency_rows": review_required_rows,
                 }
             )
-            status = "review_required"
         elif needs_review_rows:
             issues.append(
                 {
@@ -306,16 +338,12 @@ def apply_mtool_compositions(
                     "dependency_rows": needs_review_rows,
                 }
             )
-            status = "translated_needs_review"
-        else:
-            status = "preserved" if translated == entry.source else "translated"
-
-        issues.extend(
-            issue for issue in translation_issues(entry.source, translated)
-            if issue.get("type") == "duplicated_clause"
-        )
-        if issues:
-            status = status_for_output(entry.source, translated, issues)
+        if _has_line_break(entry.source):
+            issues.extend(
+                issue for issue in translation_issues(entry.source, translated)
+                if issue.get("type") == "duplicated_clause"
+            )
+        status = status_for_output(entry.source, translated, issues)
 
         key, _value = translated_items[parent_index]
         translated_items[parent_index] = (key, translated)
@@ -359,7 +387,7 @@ def _has_line_break(text: str) -> bool:
     return "\n" in text or "\r" in text
 
 
-def _requires_joint_translation(left: str, right: str) -> bool:
+def requires_joint_translation(left: str, right: str) -> bool:
     preceding = left.strip(_LAYOUT_WHITESPACE)
     following = right.strip(_LAYOUT_WHITESPACE)
     if not preceding or not following:

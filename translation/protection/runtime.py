@@ -1,8 +1,11 @@
 from __future__ import annotations
 
-from collections import Counter
 import re
+from collections import Counter
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
+
+from translation.protection.layout import split_message_wrapper
 
 
 KEY_NAMES = {
@@ -16,10 +19,20 @@ KEY_NAMES = {
 
 AMBIGUOUS_KEY_NAMES = {"start", "select"}
 
+# RPG Maker commands may have one or two literal backslashes after JSON
+# decoding. A nested variable in a command argument belongs to that command.
+# MTool also exports partial conditions, e.g. "[disableIf: v[2]".
 VARIABLE_RE = re.compile(
-    r"(%[A-Za-z0-9_]+%|\{[^{}\n]{1,40}\}|\\\\[A-Za-z]+\[[^\]]+\]|https?://\S+)"
+    r"\\{1,2}(?:[A-Za-z][A-Za-z_0-9]*\[(?:[^\[\]\r\n]|\[[^\[\]\r\n]*\])*\]"
+    r"|[.!|><^{}$]|[Ggnrt](?![A-Za-z_0-9]))"
+    r"|\[[A-Za-z_][A-Za-z0-9_]{1,31}[ \t]*[:=]"
+    r"(?:[A-Za-z0-9_.,+\-*/&|!<>=()%$'\" \t:]|\[\d+\]){1,200}(?:\]|\[\d*$|$)"
+    r"|%(?:[A-Za-z0-9_]+%(?![A-Za-z0-9_])|\d+\$[+\-0#]*\d*(?:\.\d+)?[sdifuxX]"
+    r"|\d*(?:\.\d+)?[sdifuxX](?![A-Za-z_])|[1-9]\d*)"
+    r"|\{[^{}\r\n]{1,40}\}"
+    r"|https?://[A-Za-z0-9._~:/?#\[\]@!$&*+,;=%-]+"
 )
-ANGLE_FRAGMENT_RE = re.compile(r"<[^<>\n]{1,80}>")
+ANGLE_FRAGMENT_RE = re.compile(r"<[^<>\r\n]{1,80}>")
 MULTILINE_TAG_PREFIX_RE = re.compile(r"<[A-Za-z][A-Za-z0-9_.-]{1,30}:(?![^\r\n]*>)")
 _SOURCE_TAG_PREFIX_RE = re.compile(r"^(?P<indent>[ \t\u3000]*)(?P<prefix><[A-Za-z][A-Za-z0-9_.-]{1,30}:)")
 _TARGET_TAG_PREFIX_RE = re.compile(r"^[ \t\u3000]*<[^<>\r\n:：]{1,32}[:：]")
@@ -50,16 +63,27 @@ CODE_IDENTIFIER_RE = re.compile(
 BRACKETED_KEY_RE = re.compile(r"(?P<bracket>[\[\(<])(?P<key>[A-Za-z0-9+ _-]{1,20})(?P<close>[\]\)>])")
 LINE_BREAK_RE = re.compile(r"\r\n|\r|\n")
 NUMERIC_TOKEN_RE = re.compile(
-    r"(?<![A-Za-z0-9_])"
-    r"[+\-＋－]?"
+    r"(?:(?<![0-9０-９])[+\-＋－]|(?<![A-Za-z0-9_]))"
     r"(?:[0-9]+(?:[.,][0-9]+)*|[０-９]+(?:[．，][０-９]+)*)"
     r"(?:[%％])?"
     r"(?![A-Za-z0-9_])"
 )
 RUNTIME_PLACEHOLDER_RE = re.compile(r"__KEEP_\d+__")
+_BREAK_OR_MARKER_RE = re.compile(r"[\r\n]+|__KEEP_\d+__")
 FOREIGN_RUNTIME_PLACEHOLDER_RE = re.compile(
     r"__KEEP(?:_[A-Za-z0-9]+)*__",
     re.IGNORECASE,
+)
+
+# Scan the original string once. Replacing a placeholder inside an opaque tag
+# before protecting the tag created nested markers that could not round-trip.
+_RUNTIME_TOKEN_RE = re.compile(
+    rf"{VARIABLE_RE.pattern}"
+    rf"|(?P<angle>{ANGLE_FRAGMENT_RE.pattern})"
+    rf"|{MULTILINE_TAG_PREFIX_RE.pattern}"
+    rf"|(?i:{RESOURCE_REFERENCE_RE.pattern}|{RESOURCE_EXTENSION_RE.pattern})"
+    rf"|{CODE_EXPRESSION_RE.pattern}|{CODE_IDENTIFIER_RE.pattern}"
+    rf"|{LINE_BREAK_RE.pattern}|(?P<number>{NUMERIC_TOKEN_RE.pattern})|{BRACKETED_KEY_RE.pattern}"
 )
 
 
@@ -76,7 +100,7 @@ def runtime_token_kind(value: str) -> str:
     # Chinese grammar. Formatting controls such as \C[1] remain ordered.
     if re.fullmatch(r"__(?:PERSON|TERM)_\d+__", value):
         return "movable_reference"
-    if re.fullmatch(r"\\(?:V|N|P)\[[^\]]+\]", value, re.IGNORECASE):
+    if re.fullmatch(r"\\{1,2}[VNP]\[[^\]]+\]|%\d+(?:\$[sdifux])?|\{[^{}\r\n]+\}", value, re.IGNORECASE):
         return "movable_reference"
     if NUMERIC_TOKEN_RE.fullmatch(value):
         return "numeric"
@@ -113,7 +137,7 @@ def is_runtime_angle_fragment(value: str) -> bool:
     inner = value[1:-1].strip()
     if not inner:
         return True
-    if not re.search(r"[\u3040-\u30ff\u3400-\u9fff]", inner):
+    if not re.search(r"[\u3040-\u30ff\u3400-\u9fff\uff66-\uff9d]", inner):
         return True
     return bool(
         inner.startswith(("/", "!", "?"))
@@ -135,82 +159,72 @@ def is_runtime_angle_block(value: str) -> bool:
     )
 
 
+def _runtime_spans(text: str, *, protect_numbers: bool = True) -> Iterator[tuple[int, int]]:
+    wrapper = split_message_wrapper(text)
+    start, end = 0, len(text)
+    if wrapper:
+        prefix, body, _suffix = wrapper
+        start, end = len(prefix), len(prefix) + len(body)
+        if start:
+            yield 0, start
+    while match := _RUNTIME_TOKEN_RE.search(text, start, end):
+        if match["angle"] and not is_runtime_angle_fragment(match[0]):
+            # Numeric values inside translatable labels such as <アクション1>
+            # still need their own marker.
+            start = match.start() + 1
+            continue
+        if match["key"]:
+            key = normalize_fixed_key(match["key"].replace("_", " "))
+            if key not in KEY_NAMES and key not in AMBIGUOUS_KEY_NAMES:
+                start = match.start() + 1
+                continue
+        if protect_numbers or not match["number"]:
+            yield match.span()
+        start = match.end()
+    if end < len(text):
+        yield end, len(text)
+
+
+def visible_text_ranges(text: str) -> Iterator[tuple[int, int]]:
+    """Return visible spans, including numbers in names such as 第2章."""
+    cursor = 0
+    for start, end in _runtime_spans(text, protect_numbers=False):
+        if cursor < start:
+            yield cursor, start
+        cursor = end
+    if cursor < len(text):
+        yield cursor, len(text)
+
+
+def transform_visible_text(text: str, transform: Callable[[str], str]) -> str:
+    """Apply a terminology or text fix only between game-control spans."""
+    result: list[str] = []
+    cursor = 0
+    for start, end in visible_text_ranges(text):
+        result.extend((text[cursor:start], transform(text[start:end])))
+        cursor = end
+    result.append(text[cursor:])
+    return "".join(result)
+
+
 def protect_runtime_tokens(text: str) -> tuple[str, list[ProtectedToken]]:
     if not text:
         return text, []
     tokens: list[ProtectedToken] = []
     source_markers = set(RUNTIME_PLACEHOLDER_RE.findall(text))
-    occupied_markers = set(source_markers)
-
-    def add_token(value: str) -> str:
-        index = len(tokens)
-        token = f"__KEEP_{index}__"
-        while token in occupied_markers:
+    parts: list[str] = []
+    index = cursor = 0
+    for start, end in _runtime_spans(text):
+        marker = f"__KEEP_{index}__"
+        while marker in source_markers:
             index += 1
-            token = f"__KEEP_{index}__"
-        occupied_markers.add(token)
-        tokens.append(ProtectedToken(token, value))
-        return token
-
-    protected = VARIABLE_RE.sub(lambda m: add_token(m.group(0)), text)
-    protected = ANGLE_FRAGMENT_RE.sub(
-        lambda match: add_token(match.group(0))
-        if is_runtime_angle_fragment(match.group(0))
-        else match.group(0),
-        protected,
-    )
-    # Keep the command prefix of a multiline tag, while allowing its body to
-    # be translated. A complete single-line tag was protected above.
-    protected = MULTILINE_TAG_PREFIX_RE.sub(lambda match: add_token(match.group(0)), protected)
-    protected = RESOURCE_REFERENCE_RE.sub(lambda m: add_token(m.group(0)), protected)
-    protected = RESOURCE_EXTENSION_RE.sub(lambda m: add_token(m.group(0)), protected)
-    protected = CODE_EXPRESSION_RE.sub(lambda m: add_token(m.group(0)), protected)
-    protected = CODE_IDENTIFIER_RE.sub(lambda m: add_token(m.group(0)), protected)
-    protected = LINE_BREAK_RE.sub(lambda m: add_token(m.group(0)), protected)
-    protected = NUMERIC_TOKEN_RE.sub(lambda m: add_token(m.group(0)), protected)
-
-    def bracket_repl(match: re.Match[str]) -> str:
-        key = normalize_fixed_key(match.group("key").replace("_", " "))
-        if key in KEY_NAMES or key in AMBIGUOUS_KEY_NAMES:
-            return add_token(match.group(0))
-        return match.group(0)
-
-    protected = BRACKETED_KEY_RE.sub(bracket_repl, protected)
-    return _renumber_tokens_in_source_order(
-        protected,
-        tokens,
-        reserved_markers=source_markers,
-    )
-
-
-def _renumber_tokens_in_source_order(
-    protected: str,
-    tokens: list[ProtectedToken],
-    *,
-    reserved_markers: set[str] | None = None,
-) -> tuple[str, list[ProtectedToken]]:
-    """Make marker numbers monotonic in text order so models do not reorder mixed token types."""
-    if len(tokens) < 2:
-        return protected, tokens
-    ordered = sorted(tokens, key=lambda item: protected.find(item.token))
-    sentinels: list[str] = []
-    for index, token in enumerate(ordered):
-        sentinel = f"\ufff0{index}\ufff1"
-        sentinels.append(sentinel)
-        protected = protected.replace(token.token, sentinel)
-    renumbered: list[ProtectedToken] = []
-    reserved = set(reserved_markers or ())
-    next_index = 0
-    for token, sentinel in zip(ordered, sentinels):
-        marker = f"__KEEP_{next_index}__"
-        while marker in reserved:
-            next_index += 1
-            marker = f"__KEEP_{next_index}__"
-        reserved.add(marker)
-        next_index += 1
-        protected = protected.replace(sentinel, marker)
-        renumbered.append(ProtectedToken(marker, token.value))
-    return protected, renumbered
+            marker = f"__KEEP_{index}__"
+        parts.extend((text[cursor:start], marker))
+        tokens.append(ProtectedToken(marker, text[start:end]))
+        index += 1
+        cursor = end
+    parts.append(text[cursor:])
+    return "".join(parts), tokens
 
 
 def restore_runtime_tokens(text: str, tokens: list[ProtectedToken]) -> str:
@@ -235,8 +249,10 @@ def reconcile_line_break_placeholders(
     mixed ``\n\r\n`` run to one logical newline. Ambiguous partial/mismatched
     cases remain untouched and continue to fail validation.
     """
+    if "\n" not in text and "\r" not in text:
+        return text
     line_tokens = [token for token in tokens if runtime_token_kind(token.value) == "line_break"]
-    if not line_tokens or any(text.count(token.token) for token in line_tokens):
+    if not line_tokens:
         return text
     ordered = (
         sorted(line_tokens, key=lambda item: expected_text.find(item.token))
@@ -254,15 +270,28 @@ def reconcile_line_break_placeholders(
             groups[-1].append(token)
         else:
             groups.append([token])
-    literal_breaks = list(re.finditer(r"(?:\r\n|\r|\n)+", text))
-    if len(literal_breaks) != len(groups):
+    # Some models preserve a subset of markers and render the rest literally.
+    # An existing marker anchors its group and must match the expected ID.
+    line_markers = {token.token for token in line_tokens}
+    runs: list[tuple[int, int]] = []
+    for match in _BREAK_OR_MARKER_RE.finditer(text):
+        if match[0].startswith("__") and match[0] not in line_markers:
+            continue
+        if runs and match.start() == runs[-1][1]:
+            runs[-1] = (runs[-1][0], match.end())
+        else:
+            runs.append(match.span())
+    if len(runs) != len(groups):
         return text
     parts: list[str] = []
     start = 0
-    for match, group in zip(literal_breaks, groups):
-        parts.append(text[start:match.start()])
-        parts.append("".join(token.token for token in group))
-        start = match.end()
+    for (left, right), group in zip(runs, groups):
+        expected = "".join(token.token for token in group)
+        actual = text[left:right]
+        if actual != expected and actual.strip("\r\n"):
+            return text
+        parts.extend((text[start:left], expected))
+        start = right
     parts.append(text[start:])
     return "".join(parts)
 
@@ -338,5 +367,7 @@ __all__ = [
     "runtime_token_kind",
     "restore_open_tag_prefixes",
     "strip_foreign_runtime_placeholders",
+    "transform_visible_text",
     "validate_runtime_tokens",
+    "visible_text_ranges",
 ]

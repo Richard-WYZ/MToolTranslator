@@ -649,7 +649,7 @@ def test_review_summary_counts_final_and_pending_checkpoint_entries(monkeypatch)
     monkeypatch.setattr(
         review_summary.checkpoint,
         "load_checkpoint",
-        lambda file_path: {
+        lambda file_path, *, share_model_configuration: {
             "total": 5,
             "entries": {
                 "0_0": {"status": "translated", "issues": []},

@@ -15,6 +15,7 @@ FALLBACK_CONFIG = {
 
 _BASE_DEFAULT_CONFIG = {
     "ollama_host": "http://localhost:11434",
+    "ollama_manual_models": [],
     "model_provider": "ollama",
     "third_party_api": {
         "base_url": "",
@@ -368,6 +369,8 @@ def _apply_dotenv(
                 for model, values in endpoints.items()
                 if (normalized := normalize_endpoint_types(values))
             }
+    if env.get("OLLAMA_MANUAL_MODELS"):
+        target_config["ollama_manual_models"] = _split_models(env["OLLAMA_MANUAL_MODELS"])
     if env.get("OLLAMA_DISABLED_MODELS"):
         target_config["ollama_disabled_models"] = _split_models(
             env["OLLAMA_DISABLED_MODELS"]

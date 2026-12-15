@@ -30,11 +30,11 @@ from translation.review.ai import (
     run_ai_review,
     update_ai_review_session_status,
 )
-from translation.usage import diff as usage_diff
-from translation.usage import snapshot as usage_snapshot
 from translation.usage import UsageTracker, use_tracker
+from translation.review.retry import LOCAL_REPAIR_MODEL
 from translation.terminology import Glossary
 from translation.models.transport import connection_scope
+from translation.models.router import connection_changed
 
 
 TranslateFunc = Callable[[str, str, str, dict[str, Any] | None], str]
@@ -50,6 +50,7 @@ class AIReviewTask:
         models: AIReviewModels,
         auto_apply: bool = True,
         auto_retry: bool = True,
+        quick_retry: bool = False,
         translator: TranslateFunc | None = None,
         reclassification_records: list[dict[str, Any]] | None = None,
     ):
@@ -59,6 +60,7 @@ class AIReviewTask:
         self.models = models
         self.auto_apply = bool(auto_apply)
         self.auto_retry = bool(auto_retry)
+        self.quick_retry = quick_retry
         self.translator = translator
         self.reclassification_records = [dict(record) for record in reclassification_records or []]
         self.status = "idle"
@@ -89,6 +91,7 @@ class AIReviewTask:
         self._persisted_phase = ""
         self.retry_rounds = 0
         self.no_progress_rounds = 0
+        self.rolled_back = False
 
     def start(self) -> None:
         with self._lock:
@@ -105,6 +108,8 @@ class AIReviewTask:
                 items=self.items,
                 auto_apply=self.auto_apply,
                 auto_retry=self.auto_retry,
+                quick_retry=self.quick_retry,
+                reclassification_records=self.reclassification_records,
             )
             self._persisted_phase = "preparing"
             self._thread = threading.Thread(target=self._run, daemon=True, name=f"ai-review-{self.task_id}")
@@ -138,6 +143,7 @@ class AIReviewTask:
                 "models": self.models.as_dict(),
                 "counts": dict(self.counts),
                 "auto_retry": self.auto_retry,
+                "quick_retry": self.quick_retry,
                 "retry_rounds": self.retry_rounds,
                 "no_progress_rounds": self.no_progress_rounds,
                 "token_usage": dict(self.token_usage or live_usage),
@@ -145,7 +151,9 @@ class AIReviewTask:
                 "started_at": self.started_at,
                 "finished_at": self.finished_at,
                 "updated_at": self.updated_at,
-                "can_rollback": self.status == "completed" and int(self.counts.get("applied", 0)) > 0,
+                "can_resume": self.status in {"cancelled", "error"} and bool(self.items),
+                "rolled_back": self.rolled_back,
+                "can_rollback": self.status == "completed" and not self.rolled_back and int(self.counts.get("applied", 0)) > 0,
             }
 
     def _update(self, payload: dict[str, Any]) -> None:
@@ -159,6 +167,8 @@ class AIReviewTask:
             self.updated_at = time.time()
             self.retry_rounds = max(0, int(payload.get("retry_rounds", self.retry_rounds) or 0))
             self.no_progress_rounds = max(0, int(payload.get("no_progress_rounds", self.no_progress_rounds) or 0))
+            if self._cancel_event.is_set():
+                self.status = self.phase = "stopping"
             if self.phase != self._persisted_phase:
                 self._persisted_phase = self.phase
                 persist_status = self.phase
@@ -173,6 +183,7 @@ class AIReviewTask:
             self._run_scoped()
 
     def _run_scoped(self) -> None:
+        status, error = "completed", ""
         try:
             result = run_ai_review(
                 task_id=self.task_id,
@@ -185,6 +196,7 @@ class AIReviewTask:
                 translator=self.translator,
                 auto_apply=self.auto_apply,
                 auto_retry=self.auto_retry,
+                quick_retry=self.quick_retry,
                 reclassification_records=self.reclassification_records,
             )
             from app.services.review import invalidate_review_cache
@@ -194,38 +206,30 @@ class AIReviewTask:
                 self.counts = dict(result.get("counts", self.counts))
                 self.retry_rounds = int(result.get("retry_rounds", self.retry_rounds) or 0)
                 self.no_progress_rounds = int(result.get("no_progress_rounds", self.no_progress_rounds) or 0)
-                self.status = "completed"
-                self.phase = "completed"
                 self.total = int(result.get("total", self.total) or 0)
                 self.current = self.total
                 self.percentage = 100.0
-                self.finished_at = time.time()
-                self.updated_at = self.finished_at
         except AIReviewCancelled:
-            with self._lock:
-                self.status = "cancelled"
-                self.phase = "cancelled"
-                self.finished_at = time.time()
-                self.updated_at = self.finished_at
-            update_ai_review_session_status(self.file_path, self.task_id, "cancelled")
+            status = "cancelled"
         except Exception as exc:
-            with self._lock:
-                self.status = "error"
-                self.phase = "error"
-                self.error = str(exc)
-                self.finished_at = time.time()
-                self.updated_at = self.finished_at
-            update_ai_review_session_status(self.file_path, self.task_id, "error", error=str(exc))
+            status, error = "error", str(exc)
+        # Publish a terminal task only after its last disk write. A fast resume
+        # or undo can then never lose its own session change to this thread.
+        usage = self._usage_tracker.snapshot()
+        try:
+            update_ai_review_session_status(
+                self.file_path, self.task_id, status, error=error, token_usage=usage,
+            )
+        except OSError:
+            if status != "completed":
+                error = (error + " 进度保存失败，请检查磁盘空间。").strip()
+                status = "error"
         finally:
             with self._lock:
-                self.token_usage = self._usage_tracker.snapshot()
-            update_ai_review_session_status(
-                self.file_path,
-                self.task_id,
-                self.status,
-                error=self.error,
-                token_usage=self.token_usage,
-            )
+                self.status = self.phase = status
+                self.error = error
+                self.finished_at = self.updated_at = time.time()
+                self.token_usage = usage
 
 
 def build_ai_review_items(
@@ -236,6 +240,7 @@ def build_ai_review_items(
     filter_name: str = "issues",
     query: str = "",
     search_scope: str = "both",
+    quick_retry: bool = False,
 ) -> list[dict[str, Any]]:
     ctx = load_review_context(file_path)
     requested_rows: list[int]
@@ -244,6 +249,8 @@ def build_ai_review_items(
     elif scope == "all":
         requested_rows = list(matching_review_rows(ctx, "issues"))
     elif scope == "filter":
+        if quick_retry and filter_name not in ctx["rows_by_filter"]:
+            raise ValueError("筛选条件已失效，请重新选择")
         requested_rows = list(matching_review_rows(ctx, filter_name, query, search_scope))
     elif scope == "selected":
         requested_rows = list(dict.fromkeys(int(row) for row in rows or []))
@@ -263,6 +270,10 @@ def build_ai_review_items(
         if column.get("derived_review"):
             continue
         source = str(column.get("original", ""))
+        if checkpoint.manual_review_matches(ctx["cp_entries"].get(f"{row}_0"), source):
+            continue
+        if quick_retry and scope != "selected" and column["status"] != "review_required":
+            continue
         issues = list(column.get("violations", []) or [])
         if not issues and column.get("review_reasons"):
             issues = [
@@ -270,7 +281,7 @@ def build_ai_review_items(
                 for reason in column.get("review_reasons", [])
             ]
         neighbors = []
-        for neighbor_row in range(max(0, row - 2), min(ctx["total_rows"], row + 3)):
+        for neighbor_row in (() if quick_retry else range(max(0, row - 2), min(ctx["total_rows"], row + 3))):
             if neighbor_row == row:
                 continue
             neighbors.append({
@@ -279,7 +290,7 @@ def build_ai_review_items(
                 "original": ctx["source_texts"][neighbor_row],
                 "translated": ctx["translated_texts"][neighbor_row],
             })
-        related = _related_translation_examples(
+        related = [] if quick_retry else _related_translation_examples(
             row,
             source,
             ctx["source_texts"],
@@ -304,14 +315,12 @@ def build_ai_review_items(
     return items
 
 
-def build_reclassification_records(file_path: str) -> list[dict[str, Any]]:
+def build_reclassification_records(file_path: str, *, rows: list[int] | None = None) -> list[dict[str, Any]]:
     ctx = load_review_context(file_path)
     glossary = Glossary(file_path=checkpoint.get_glossary_path(file_path))
     return build_deterministic_reclassification_records(
-        list(ctx["source_texts"]),
-        list(ctx["translated_texts"]),
-        dict(ctx["cp_entries"]),
-        glossary=glossary,
+        ctx["source_texts"], ctx["translated_texts"], ctx["cp_entries"],
+        glossary=glossary, rows=rows,
     )
 
 
@@ -319,14 +328,14 @@ def _scoped_reclassification_records(
     file_path: str, *, scope: str, rows: list[int] | None,
     filter_name: str, query: str, search_scope: str,
 ) -> list[dict[str, Any]]:
-    records = build_reclassification_records(file_path)
+    ctx = load_review_context(file_path)
     if scope == "selected":
-        allowed = set(rows or [])
+        allowed = list(dict.fromkeys(rows or []))
     elif scope == "filter":
-        allowed = set(matching_review_rows(load_review_context(file_path), filter_name, query, search_scope))
+        allowed = list(matching_review_rows(ctx, filter_name, query, search_scope))
     else:
-        return records
-    return [record for record in records if int(record["row"]) in allowed]
+        allowed = list(matching_review_rows(ctx, "required" if scope == "required" else "issues"))
+    return build_reclassification_records(file_path, rows=allowed)
 
 
 def _related_translation_examples(
@@ -378,6 +387,8 @@ def _related_translation_examples(
         else ""
     )
     ranked: list[tuple[int, int]] = []
+    if not (short_name or distinctive or honorific_phrases or honorific_bases):
+        return []
     for candidate_row, candidate_source in enumerate(source_texts):
         if candidate_row == row:
             continue
@@ -484,7 +495,7 @@ def resolve_ai_review_models(
     basic = [model for model in enabled if _tested_available(statuses, model, "basic")]
     adult = [model for model in basic if _tested_available(statuses, model, "adult")]
     if not basic:
-        raise ValueError("No enabled model has a current successful basic test; test a model in Settings first")
+        raise ValueError("请在设置中测试一个已启用的模型，或直接使用快速重试")
 
     review = _resolve_requested_model(review_model, basic, preferred=QUALITY_PRIMARY_MODEL, label="review")
     verifier = _resolve_requested_model(
@@ -495,7 +506,7 @@ def resolve_ai_review_models(
         avoid=review,
     )
     if needs_sensitive and not adult:
-        raise ValueError("No enabled model has a current successful sensitive-content test")
+        raise ValueError("请先在模型选项中测试成人内容兼容性，或直接使用快速重试")
     sensitive = _resolve_requested_model(
         sensitive_model,
         adult or [review],
@@ -508,6 +519,20 @@ def resolve_ai_review_models(
         avoid=sensitive,
     )
     return AIReviewModels(review, verifier, sensitive, sensitive_verifier)
+
+
+def _retry_models(model: str | None) -> AIReviewModels:
+    if model == LOCAL_REPAIR_MODEL:
+        return AIReviewModels(model, "", model, "")
+    selected = canonical_model_id(model)
+    enabled = {
+        canonical_model_id(item.get("name")) for item in available_models()
+        if item.get("enabled", True)
+    }
+    if not selected or selected not in enabled:
+        raise ValueError("请先选择已启用的重试模型，或在设置中刷新模型目录")
+    # No implicit switch to a different provider or a second, paid verifier.
+    return AIReviewModels(selected, "", selected, "")
 
 
 def start_ai_review_task(
@@ -527,14 +552,22 @@ def start_ai_review_task(
     coordinator: TaskCoordinator | None = None,
     query: str = "",
     search_scope: str = "both",
+    quick_retry: bool = False,
 ) -> AIReviewTask:
-    items = build_ai_review_items(file_path, scope=scope, rows=rows, filter_name=filter_name, query=query, search_scope=search_scope)
-    reclassification_records = _scoped_reclassification_records(file_path, scope=scope, rows=rows, filter_name=filter_name, query=query, search_scope=search_scope)
+    if quick_retry and not Path(translated_path(file_path)).is_file():
+        raise FileNotFoundError("Missing translated output")
+    items = build_ai_review_items(
+        file_path, scope=scope, rows=rows, filter_name=filter_name,
+        query=query, search_scope=search_scope, quick_retry=quick_retry,
+    )
+    reclassification_records = [] if quick_retry else _scoped_reclassification_records(
+        file_path, scope=scope, rows=rows, filter_name=filter_name, query=query, search_scope=search_scope,
+    )
     if not items and not reclassification_records:
-        raise ValueError("No entries match the selected AI review scope")
+        raise ValueError("所选范围里没有可重试的条目，已跳过人工编辑" if quick_retry else "当前范围没有待检查的条目")
     reclassified_rows = {int(record["row"]) for record in reclassification_records}
     model_items = [item for item in items if int(item.get("row", -1)) not in reclassified_rows]
-    models = (
+    models = _retry_models(review_model) if quick_retry else (
         resolve_ai_review_models(
             review_model=review_model,
             verifier_model=verifier_model,
@@ -556,23 +589,35 @@ def start_ai_review_task(
         models=models,
         auto_apply=auto_apply,
         auto_retry=auto_retry,
+        quick_retry=quick_retry,
         translator=translator,
         reclassification_records=reclassification_records,
     )
+    return _start_registered(task, registry, translation_tasks, coordinator)
+
+
+def _start_registered(
+    task: AIReviewTask, registry: MutableMapping[str, AIReviewTask],
+    translation_tasks: Mapping[str, Any] | None, coordinator: TaskCoordinator | None,
+) -> AIReviewTask:
     coordinator = coordinator or default_task_coordinator()
+    with coordinator.admission(
+        file_path=task.file_path, translation_tasks=translation_tasks, ai_review_tasks=registry, kind="ai_review",
+    ):
+        previous = registry.get(task.task_id)
+        task.status = "preparing"
+        registry[task.task_id] = task
     try:
-        with coordinator.admission(
-            file_path=file_path,
-            translation_tasks=translation_tasks,
-            ai_review_tasks=registry,
-            kind="ai_review",
-        ):
-            # Reserve the file before the background thread is started.
-            task.status = "preparing"
-            registry[task.task_id] = task
-    except RuntimeError:
-        raise
-    task.start()
+        task.start()
+    except Exception as exc:
+        # A failed session write must never leave the project locked as active.
+        with coordinator.file_operation(task.file_path):
+            if registry.get(task.task_id) is task:
+                if previous is None:
+                    registry.pop(task.task_id, None)
+                else:
+                    registry[task.task_id] = previous
+        raise RuntimeError("复核任务启动失败，请检查项目文件与可用磁盘空间") from exc
     return task
 
 
@@ -628,7 +673,12 @@ def persisted_ai_review_progress(file_path: str) -> dict[str, Any] | None:
     interrupted = stored_status in AI_REVIEW_ACTIVE_STATUSES | {"stopping"}
     status = "interrupted" if interrupted else "completed" if stored_status == "candidate_ready" else stored_status or "idle"
     total = max(len(items), len(records))
-    current = total if status == "completed" else 0
+    current = total if status == "completed" else min(total, len((session.get("work") or {}).get("primary", {})))
+    if session.get("rolled_back_at"):
+        counts["applied"] = max(0, counts["applied"] - int(session.get("rollback_restored") or 0))
+    counts["local"] = sum(
+        1 for record in records if record.get("applied") and record.get("review_model") == LOCAL_REPAIR_MODEL
+    )
     return {
         "task_id": str(session.get("task_id", "")),
         "file_path": os.path.abspath(file_path),
@@ -636,7 +686,7 @@ def persisted_ai_review_progress(file_path: str) -> dict[str, Any] | None:
         "phase": status,
         "current": current,
         "total": total,
-        "percentage": 100.0 if status == "completed" else 0.0,
+        "percentage": (current / total * 100.0) if total else 0.0,
         "elapsed_seconds": 0.0,
         "eta_seconds": None,
         "models": dict(session.get("models", {}) or {}),
@@ -646,9 +696,11 @@ def persisted_ai_review_progress(file_path: str) -> dict[str, Any] | None:
         "started_at": session.get("started_at", ""),
         "finished_at": session.get("finished_at", ""),
         "updated_at": session.get("updated_at", ""),
-        "can_resume": interrupted and bool(items),
+        "can_resume": (interrupted or status in {"cancelled", "error"}) and bool(items),
+        "rolled_back": bool(session.get("rolled_back_at")),
         "can_rollback": counts["applied"] > 0 and not session.get("rolled_back_at"),
         "auto_retry": bool(request.get("auto_retry", True)),
+        "quick_retry": bool(request.get("quick_retry")),
         "retry_rounds": int((session.get("retry") or {}).get("rounds", 0) or 0),
         "no_progress_rounds": int((session.get("retry") or {}).get("no_progress_rounds", 0) or 0),
     }
@@ -666,11 +718,25 @@ def resume_ai_review_task(
     session = get_ai_review_session(file_path, task_id)
     if not session:
         raise ValueError(f"AI review session not found: {task_id}")
+    if session.get("status") in {"completed", "candidate_ready"} or session.get("rolled_back_at"):
+        raise ValueError("任务已结束，请从当前列表选择要重试的条目")
     request = session.get("request", {}) or {}
     items = request.get("items", []) or []
     model_data = session.get("models", {}) or {}
     if not items or not model_data:
         raise ValueError("AI review session does not contain a resumable request snapshot")
+    quick_retry = bool(request.get("quick_retry"))
+    saved_connections = request.get("connections") or {}
+    if any(connection_changed(model, saved_connections.get(model, {})) for model in model_data.values() if model):
+        raise ValueError("连接已切换。请恢复原服务后继续，或从当前列表选择新模型重试。")
+    if quick_retry:
+        # A stopped task releases the project for editing. Resume only the same
+        # unresolved source/value pairs, before paying to send any text again.
+        ctx = load_review_context(file_path)
+        items = [item for item in items if _retry_snapshot_matches(item, ctx)]
+        if not items:
+            raise ValueError("这些条目已经发生变化，请从当前列表重新选择")
+        _retry_models(model_data.get("review"))
     task = AIReviewTask(
         task_id=task_id,
         file_path=file_path,
@@ -683,20 +749,28 @@ def resume_ai_review_task(
         ),
         auto_apply=bool(request.get("auto_apply", True)),
         auto_retry=bool(request.get("auto_retry", True)),
+        quick_retry=quick_retry,
         translator=translator,
-        reclassification_records=build_reclassification_records(file_path),
+        reclassification_records=[] if quick_retry else list(request.get("reclassification_records") or []),
     )
-    coordinator = coordinator or default_task_coordinator()
-    with coordinator.admission(
-        file_path=file_path,
-        translation_tasks=translation_tasks,
-        ai_review_tasks=registry,
-        kind="ai_review",
-    ):
-        task.status = "preparing"
-        registry[task_id] = task
-    task.start()
-    return task
+    return _start_registered(task, registry, translation_tasks, coordinator)
+
+
+def _retry_snapshot_matches(item: dict[str, Any], ctx: dict[str, Any]) -> bool:
+    row = int(item["row"])
+    if not 0 <= row < ctx["total_rows"]:
+        return False
+    columns = ctx["columns_by_row"][row]
+    if not columns:
+        return False
+    column = columns[0]
+    return (
+        column.get("status") in {"review_required", "translated_needs_review"}
+        and not column.get("derived_review")
+        and item["source"] == column.get("original")
+        and item["current"] == column.get("translated")
+        and not checkpoint.manual_review_matches(ctx["cp_entries"].get(f"{row}_0"), item["source"])
+    )
 
 
 def rollback_ai_review_task(task: AIReviewTask) -> dict[str, Any]:
@@ -706,6 +780,7 @@ def rollback_ai_review_task(task: AIReviewTask) -> dict[str, Any]:
     from app.services.review import invalidate_review_cache
 
     invalidate_review_cache(task.file_path)
+    task.rolled_back = True
     if result.get("restored"):
         task.counts["applied"] = max(0, int(task.counts.get("applied", 0)) - int(result["restored"]))
     return result

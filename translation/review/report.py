@@ -12,10 +12,6 @@ from translation.review.summary import build_review_summary
 
 
 REVIEW_STATUSES = {"translated_needs_review", "review_required"}
-DERIVED_COMPOSITION_ISSUES = {
-    "composed_dependency_review_required",
-    "composed_dependency_needs_review",
-}
 
 
 def review_report_path(file_path: str, output_path: str | None = None) -> str:
@@ -24,7 +20,7 @@ def review_report_path(file_path: str, output_path: str | None = None) -> str:
 
 
 def build_review_report(file_path: str, output_path: str | None = None) -> dict[str, Any]:
-    data = checkpoint.load_checkpoint(file_path)
+    data = checkpoint.load_checkpoint(file_path, share_model_configuration=True)
     review_entries: list[dict[str, Any]] = []
     derived_review_entries = 0
     for entry_key, entry in (data.get("entries", {}) or {}).items():
@@ -39,16 +35,7 @@ def build_review_report(file_path: str, output_path: str | None = None) -> dict[
         if status not in REVIEW_STATUSES:
             continue
         issues = entry.get("issues", []) or []
-        issue_types = {
-            str(issue.get("type", ""))
-            for issue in issues
-            if isinstance(issue, dict)
-        }
-        if (
-            str(entry.get("entry_classification", "")) == "composed_multiline"
-            and issue_types
-            and issue_types.issubset(DERIVED_COMPOSITION_ISSUES)
-        ):
+        if checkpoint.is_derived_composition_review(entry):
             derived_review_entries += 1
             continue
         review_reasons = entry.get("review_reasons", []) or [
@@ -77,8 +64,8 @@ def build_review_report(file_path: str, output_path: str | None = None) -> dict[
             "review_reasons": review_reasons,
             "updated_at": entry.get("updated_at", ""),
         })
-    summary = build_review_summary(file_path).as_dict()
-    summary["raw_review_queue_size"] = summary["review_queue_size"]
+    summary = build_review_summary(file_path, data=data).as_dict()
+    summary["raw_review_queue_size"] = len(review_entries) + derived_review_entries
     summary["derived_review_entries"] = derived_review_entries
     summary["review_queue_size"] = len(review_entries)
     return {
@@ -90,11 +77,13 @@ def build_review_report(file_path: str, output_path: str | None = None) -> dict[
     }
 
 
-def write_review_report(file_path: str, output_path: str | None = None) -> str:
+def write_review_report(
+    file_path: str, output_path: str | None = None, *, audited_rows: set[int] | None = None,
+) -> str:
     target = Path(review_report_path(file_path, output_path))
     target.parent.mkdir(parents=True, exist_ok=True)
     translated_path = str(Path(output_path or default_output_path(file_path)))
-    artifact_validation = reconcile_final_artifact(file_path, translated_path)
+    artifact_validation = reconcile_final_artifact(file_path, translated_path, audited_rows=audited_rows)
     payload = build_review_report(file_path, output_path)
     payload["artifact_validation"] = artifact_validation
     target.write_text(

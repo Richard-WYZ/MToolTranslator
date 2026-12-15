@@ -2,12 +2,40 @@
 from __future__ import annotations
 
 import json
+from ipaddress import ip_address
 from typing import Any
+from urllib.parse import urlsplit
 
-from translation.models.protocols import normalize_endpoint_types
+from translation.models.protocols import KNOWN_ENDPOINT_SUFFIXES, normalize_endpoint_types
 
 
 PROVIDER_PRESETS = (
+    {"id": "magpie", "name": "Magpie", "style": "openai",
+     "base_url": "http://127.0.0.1:3425/v1", "disable_thinking": True},
+    {"id": "lmstudio", "name": "LM Studio", "style": "openai",
+     "base_url": "http://127.0.0.1:1234/v1", "disable_thinking": True},
+    {"id": "local_openai", "name": "本机 OpenAI 兼容", "style": "openai",
+     "base_url": "http://127.0.0.1:8080/v1", "disable_thinking": True},
+    {"id": "openrouter", "name": "OpenRouter", "style": "openai",
+     "base_url": "https://openrouter.ai/api/v1", "disable_thinking": True},
+    {"id": "openai_official", "name": "OpenAI", "style": "responses",
+     "base_url": "https://api.openai.com/v1", "disable_thinking": True},
+    {"id": "anthropic_official", "name": "Anthropic Claude", "style": "anthropic",
+     "base_url": "https://api.anthropic.com/v1", "disable_thinking": True},
+    {"id": "gemini", "name": "Google Gemini", "style": "openai",
+     "base_url": "https://generativelanguage.googleapis.com/v1beta/openai", "disable_thinking": True},
+    {"id": "deepseek", "name": "DeepSeek", "style": "openai",
+     "base_url": "https://api.deepseek.com", "disable_thinking": True},
+    {"id": "dashscope", "name": "阿里云百炼 · 北京", "style": "openai",
+     "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1", "disable_thinking": True},
+    {"id": "siliconflow", "name": "硅基流动", "style": "openai",
+     "base_url": "https://api.siliconflow.cn/v1", "disable_thinking": True},
+    {"id": "moonshot", "name": "月之暗面 Kimi", "style": "openai",
+     "base_url": "https://api.moonshot.cn/v1", "disable_thinking": True},
+    {"id": "zhipu", "name": "智谱 GLM", "style": "openai",
+     "base_url": "https://open.bigmodel.cn/api/paas/v4", "disable_thinking": True},
+    {"id": "ollama_cloud", "name": "Ollama Cloud", "style": "openai",
+     "base_url": "https://ollama.com/v1", "disable_thinking": True},
     {"id": "opendesign_go", "name": "OpenDesign Go", "style": "openai",
      "base_url": "https://amr-link.open-design.ai/v1", "disable_thinking": True},
     {"id": "opencode_go", "name": "OpenCode Go", "style": "opencode_go",
@@ -23,6 +51,46 @@ PROVIDER_PRESETS = (
 
 def provider_preset(preset_id: str) -> dict[str, Any]:
     return next((dict(item) for item in PROVIDER_PRESETS if item["id"] == preset_id), {})
+
+
+def normalize_api_base_url(raw: str) -> str:
+    """Remove only a terminal operation path, retaining version and proxy prefixes."""
+    base = str(raw or "").strip().rstrip("/")
+    try:
+        path = urlsplit(base).path
+    except ValueError:
+        return base  # Validation belongs to the settings/connection boundary.
+    for suffix in KNOWN_ENDPOINT_SUFFIXES:
+        if path.lower().endswith(suffix) and base.endswith(path):
+            return base[:-len(suffix)].rstrip("/")
+    return base
+
+
+def is_loopback_http_url(url: str) -> bool:
+    """Accept literal loopback addresses or localhost, without DNS or URL credentials."""
+    if not url or any(c in url for c in ("\\", "?", "#", "@", "%")) or any(ord(c) < 33 for c in url):
+        return False
+    try:
+        parts = urlsplit(url)
+        host = parts.hostname
+        if parts.scheme not in {"http", "https"} or not host or parts.port == 0:
+            return False
+        authority = f"[{host}]" if ":" in host else host
+        if parts.port is not None:
+            authority += f":{parts.port}"
+        if parts.netloc.lower() != authority:
+            return False
+        if host == "localhost":
+            return True
+        address = ip_address(host)
+        return address.is_loopback and (address.version == 4 or int(address) == 1)
+    except ValueError:
+        return False
+
+
+def allow_keyless_api(preset: str, base_url: str) -> bool:
+    """Only explicit local presets can omit a private API key."""
+    return preset in {"magpie", "lmstudio", "local_openai"} and is_loopback_http_url(base_url)
 
 
 def saved_api_profiles(values: dict[str, str]) -> tuple[list[dict[str, Any]], str]:

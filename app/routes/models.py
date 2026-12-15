@@ -74,14 +74,15 @@ def preflight(req: PreflightRequest):
         req.profile_options,
     )
     analysis = classify_mtool_file(req.file_path)
-    deterministic = int(analysis.get("classes", {}).get("deterministic", 0) or 0)
     model_bound = sum(
         int(count or 0)
         for key, count in analysis.get("classes", {}).items()
         if key.endswith("_model")
     )
-    checkpoint_data = checkpoint.load_checkpoint(req.file_path)
-    checkpoint_stats = checkpoint_data.get("stats", {}) if checkpoint_data.get("version") == 2 else {}
+    checkpoint_data = checkpoint.load_checkpoint(req.file_path, share_model_configuration=True)
+    checkpoint_stats = checkpoint_data.get("stats", {}) if (
+        checkpoint_data.get("entries") or checkpoint_data.get("stats", {}).get("total")
+    ) else {}
     checkpoint_model = str(checkpoint_data.get("model") or "")
     checkpoint_model_match = bool(checkpoint_stats) and checkpoint_model == selected_model
     warnings = []
@@ -97,8 +98,7 @@ def preflight(req: PreflightRequest):
         warnings.append("自定义参数未经过完整基准验证，请在正式翻译前先用样本测试。")
     if checkpoint_stats and not checkpoint_model_match:
         warnings.append(
-            f"现有断点使用 {checkpoint_model or '未知模型'}；当前任务使用 {selected_model}，"
-            "旧条目会按检查点契约重新校验，不能保证直接复用。"
+            f"已有进度使用 {checkpoint_model or '其他模型'}。切换到 {selected_model} 后会重新校验，部分自动译文可能重新翻译。"
         )
     return {
         "ok": not any("不可用" in warning for warning in warnings),
@@ -117,7 +117,7 @@ def preflight(req: PreflightRequest):
             "total": int(checkpoint_stats.get("total", 0) or 0),
             "saved_model": checkpoint_model,
             "model_match": checkpoint_model_match,
-            "reuse_status": "validation_pending" if checkpoint_model_match else "model_mismatch",
+            "reuse_status": "none" if not checkpoint_stats else "validation_pending" if checkpoint_model_match else "model_mismatch",
         },
         "effective_batch": {
             "concurrency": profile["concurrency"],

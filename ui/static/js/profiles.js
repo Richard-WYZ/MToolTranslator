@@ -29,11 +29,12 @@ async function fetchModelCatalog(context, local, refresh, showNotice) {
         var payload = await API.get("/models" + (local ? "?discover_local=true&refresh=" + (refresh ? "true" : "false") : ""));
         // A provider may have changed while an optional local probe was running.
         if (context !== modelCatalogContext()) return loadModels(false);
-        state.models = payload.models || [];
+        state.models = (payload.models || []).filter(function (model) { return model.enabled !== false; });
         state.runtime = payload.runtime || {};
         state.modelDiscovery = payload.discovery || {};
         configureProfiles();
         renderProfile();
+        if (state.page === "review") populateAIReviewModels();
         if (state.settings && !state.settingsDirty) {
             initializeModelCatalog();
             renderSettings();
@@ -63,7 +64,9 @@ function configureProfiles() {
         : "本地模型尚未检测";
 
     var saved = localStorage.getItem("lgt.executionProfile");
+    var preferLocal = saved === "local" || (!saved && state.runtime.default_provider === "ollama");
     var candidate = profiles.find(function (profile) { return profile.id === saved && profile.available; });
+    if (preferLocal) candidate = profiles.find(function (profile) { return profile.id === "local"; });
     if (!candidate) candidate = profiles.find(function (profile) { return profile.id === "quality_first" && profile.available; });
     if (!candidate) candidate = profiles.find(function (profile) { return profile.available; });
     if (candidate) state.profile = candidate.id;
@@ -99,12 +102,14 @@ function fillModelSelect(select, models, selected, allowEmpty) {
         var provider = model.provider || "other";
         if (!groups[provider]) {
             groups[provider] = document.createElement("optgroup");
-            groups[provider].label = provider === "api" ? activeApiProviderName() : "本地 Ollama（实时）";
+            groups[provider].label = provider === "api" ? activeApiProviderName() : "Ollama";
             select.appendChild(groups[provider]);
         }
         var option = document.createElement("option");
         option.value = model.id || model.name;
-        option.textContent = model.display_name || modelLabel(model.name);
+        option.textContent = (model.display_name || modelLabel(model.name))
+            + (provider === "ollama" && /[:-]cloud$/i.test(option.value) ? " · 云模型" : "")
+            + (model.manual ? " · 手动添加" : "");
         groups[provider].appendChild(option);
     });
     var values = models.map(function (model) { return model.id || model.name; });
@@ -117,7 +122,7 @@ function populateModelSelectors() {
     var localModels = modelsForProvider("ollama");
     var current = state.profile === "quality_first"
         ? selectedModel()
-        : primary.value || localStorage.getItem("lgt.selectedModel") || (state.runtime && state.runtime.default_model) || "";
+        : state.primaryModel || localStorage.getItem("lgt.selectedModel") || primary.value || (state.runtime && state.runtime.default_model) || "";
     var visible = state.profile === "local" ? localModels : apiModels;
     var visibleIds = visible.map(function (model) { return model.id || model.name; });
     if (!visibleIds.includes(current)) {
@@ -128,11 +133,33 @@ function populateModelSelectors() {
                 ? "api:qwen3.7-plus"
                 : visibleIds[0] || "";
     }
-    fillModelSelect(primary, visible, current, false);
+    var defaultProfile = runtimeProfile("quality_first");
+    var defaultId = defaultProfile && defaultProfile.primary_model;
+    fillModelSelect(primary, visible.map(function (model) {
+        if (model.id !== defaultId || !defaultProfile.available) return model;
+        return Object.assign({}, model, { display_name: modelLabel(model.id) + "（当前默认）" });
+    }), current, false);
     ["fast-model", "sensitive-model", "quality-model"].forEach(function (id) {
         var target = id === "quality-model" ? "api:qwen3.7-plus" : "api:minimax-m3";
         fillModelSelect(el(id), apiModels, el(id).value || target, true);
     });
+}
+
+function changePrimaryModel(value) {
+    var profile = runtimeProfile("quality_first");
+    if (state.profile === "quality_first" && profile && value !== profile.primary_model) {
+        state.profile = "single_model";
+        el("translation-options").querySelector('input[value="single_model"]').checked = true;
+    }
+    state.primaryModel = value;
+    localStorage.setItem("lgt.selectedModel", value);
+    state.review.retryModel = "";
+    renderProfile();
+}
+
+function translationModelReady() {
+    var profile = runtimeProfile(state.profile);
+    return Boolean(profile && profile.available && selectedModel() && el("model-select").value);
 }
 
 function selectedModel() {
@@ -172,35 +199,37 @@ function renderProfile() {
     all(".profile-card").forEach(function (card) {
         card.classList.toggle("selected", card.dataset.profileCard === state.profile);
     });
-    localStorage.setItem("lgt.executionProfile", state.profile);
+    if (runtimeProfile(state.profile)?.available) localStorage.setItem("lgt.executionProfile", state.profile);
     populateModelSelectors();
     var primary = el("model-select");
     var quality = state.profile === "quality_first";
-    primary.disabled = quality;
-    if (quality) {
-        var qualityModel = selectedModel();
-        fillModelSelect(primary, [{
-            id: qualityModel,
-            name: qualityModel,
-            provider: qualityModel.split(":", 1)[0],
-            display_name: modelLabel(qualityModel) + "（当前默认）",
-        }], qualityModel, false);
-    }
+    primary.disabled = !primary.value;
     el("advanced-config").style.display = state.profile === "custom" ? "block" : "none";
     if (state.profile === "custom") el("advanced-config").open = true;
     var descriptions = {
         quality_first: "使用当前提供商可用的模型或已应用的测试策略。",
         single_model: "整个任务只使用这个 API 模型。",
-        local: "整个任务只使用这个本地 Ollama 模型。",
+        local: "使用当前 Ollama 服务，选择云模型时会联网。",
         custom: "此模型用于普通文本；其他模型在高级配置中选择。",
     };
     var profile = runtimeProfile(state.profile);
-    el("model-help").textContent = quality && profile && profile.description
-        ? profile.description
-        : descriptions[state.profile] || "";
+    var ready = translationModelReady();
+    el("model-help").hidden = ready && quality && (profile.routes || []).length <= 1;
+    el("model-help").textContent = !ready
+        ? (state.profile === "local" ? el("local-profile-note").textContent + "，请检查本地服务或切换方案。"
+            : "打开模型设置，连接 API 并选择默认模型，或使用本地 Ollama。")
+        : quality && profile.description || descriptions[state.profile] || "";
+    el("btn-open-settings").classList.toggle("btn-primary", !ready);
+    el("btn-open-settings").classList.toggle("btn-secondary", ready);
+    el("btn-open-settings").classList.toggle("icon-only", ready);
+    el("model-setup-label").hidden = ready;
     el("profile-step-state").textContent = profile ? profile.name : state.profile;
-    renderRouteMap();
-    invalidatePreflight();
+    // A late local discovery response should not reset an unrelated API preflight.
+    var signature = JSON.stringify([modelCatalogContext(), state.profile, selectedModel(), profileOptions(), profile, ready]);
+    if (state.profileSignature !== signature) {
+        state.profileSignature = signature;
+        invalidatePreflight();
+    } else updateActionStates();
 }
 
 function effectiveRoutes() {
@@ -226,26 +255,16 @@ function renderRouteMap() {
     el("route-map").innerHTML = routes.map(function (route) {
         return '<span class="route-chip"><b>' + escapeHtml(route.role) + '</b><span>' + escapeHtml(modelLabel(route.model) || "未选择") + "</span></span>";
     }).join("");
-    var profileName = { quality_first: "默认设置", single_model: "指定联网模型", local: "本地 Ollama", custom: "自定义设置" }[state.profile];
     var isLocal = state.profile === "local";
-    var privacy = isLocal ? "local" : "online";
-    el("privacy-badge").className = "privacy-badge " + privacy;
-    el("privacy-badge").textContent = privacy === "local" ? "仅本机" : privacy === "hybrid" ? "混合" : "联网";
-    el("privacy-copy").textContent = privacy === "local"
-        ? "文本只发送到本机 Ollama 服务。"
-        : "文本会通过 " + activeApiProviderName() + " 发送给所选模型。";
-    el("summary-profile").textContent = profileName;
-    el("summary-model").textContent = modelLabel(selectedModel()) || "未选择";
-    var options = profileOptions();
-    var concurrency = state.profile === "quality_first" ? 10 : state.profile === "custom" ? options.api_concurrency : state.profile === "local" ? 1 : 10;
-    var batch = state.profile === "quality_first" ? 40 : state.profile === "custom" ? options.json_batch_size : 40;
-    el("summary-batch").textContent = concurrency + " / " + batch;
-    el("top-provider").textContent = privacy === "local" ? "Ollama · 本地" : privacy === "hybrid" ? "本地 + API" : activeApiProviderName() + " · 联网";
-    el("btn-start").textContent = state.startPreparing ? "正在准备…" : "开始翻译";
+    var provider = activeApiProviderName();
+    el("top-provider").textContent = !translationModelReady() ? "配置模型"
+        : isLocal ? "本地 Ollama" : provider === "联网 API" ? provider : provider + " · API";
 }
 
 function invalidatePreflight() {
     state.preflight = null;
+    el("preflight-state").textContent = "开始时自动检查";
+    el("preflight-empty").textContent = "尚未检查";
     el("preflight-empty").hidden = false;
     el("preflight-result").hidden = true;
     updateActionStates();

@@ -4,10 +4,8 @@ from typing import Any, Callable, TYPE_CHECKING
 
 import translation.checkpoint as checkpoint
 from translation.batching import apply_batch_translation_results, default_batch_options
-from translation.config import batch_translation_config
 from translation.output import write_json_items
-from translation.workflow.composition import finalize_mtool_compositions
-from translation.workflow.glossary_finalize import finalize_glossary_evidence
+from translation.workflow.parallel_progress import finalize_parallel_run
 
 
 if TYPE_CHECKING:
@@ -57,6 +55,8 @@ def translate_json_batched_workflow(
             batch_cfg,
         )
 
+    collection_records: list[dict[str, Any]] = []
+    progress_records: list[dict[str, Any]] = []
     try:
         idx = 0
         while idx < len(translated_items):
@@ -72,7 +72,13 @@ def translate_json_batched_workflow(
                 total_targets,
                 processed_targets,
                 progress_callback,
+                progress_records=collection_records,
             )
+            # Local translation used to rewrite the entire checkpoint for
+            # every deterministic row, even between two model requests.
+            if collection_records:
+                checkpoint.save_progress_many(file_path, collection_records)
+                collection_records.clear()
             if not candidates:
                 idx = next_idx
                 continue
@@ -95,7 +101,6 @@ def translate_json_batched_workflow(
                 pipeline._resolve_candidate_batch_protocol(configured_protocol, batch_protocol, candidates),
             )
 
-            progress_records: list[dict[str, Any]] = []
             processed_targets, glossary_changed = apply_batch_translation_results(
                 candidates=candidates,
                 translated_payloads=translated_payloads,
@@ -117,25 +122,17 @@ def translate_json_batched_workflow(
             )
 
             checkpoint.save_progress_many(file_path, progress_records)
+            progress_records.clear()
             if glossary_changed:
                 pipeline.glossary.save()
             idx = next_idx
     finally:
-        try:
-            finalize_glossary_evidence(pipeline, file_path, deferred_confirmed_terms, translated_items)
-            processed_targets = finalize_mtool_compositions(
-                pipeline,
-                file_path=file_path,
-                translated_items=translated_items,
-                processed_targets=processed_targets,
-                total_targets=total_targets,
-                progress_callback=progress_callback,
-            )
-            checkpoint.set_glossary_version(file_path, pipeline.glossary.version(), update_entries=True)
-            pipeline._update_token_usage(file_path)
-        finally:
-            if pipeline._writer:
-                pipeline._writer.stop()
+        finalize_parallel_run(
+            pipeline, file_path=file_path, translated_items=translated_items,
+            processed_targets=processed_targets, total_targets=total_targets,
+            progress_callback=progress_callback, collection_records=collection_records,
+            result_records=progress_records, deferred_confirmed_terms=deferred_confirmed_terms,
+        )
 
     write_json_items(translated_items, target_path)
     return translated_items

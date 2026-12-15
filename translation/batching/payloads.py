@@ -27,16 +27,26 @@ def build_batch_system_prompt(
     include_review: bool = False,
     include_context: bool = False,
 ) -> str:
-    response_shape = (
-        '[[0,"translation"],[1,"translation"]]'
-        if compact
-        else '{"items":[{"i":0,"t":"translation"}]}'
-    )
-    input_shape = (
-        "Each input record is [id, Japanese text] or [id, Japanese text, [[term source, term target]]]. "
-        if compact
-        else ""
-    )
+    if compact:
+        context = (
+            "contexts 只读（read-only contexts）。context_refs 按上下文编号、行号和可选相对位置引用，仅用于理解场景。"
+            "相邻条目可能无关，禁止抄入上下文。"
+            if include_context else ""
+        )
+        review = (
+            "逐项修复 issues，previous 仅供排错。依据日文重新翻译，清除残留假名与多余重复，逐行核对内容。"
+            "保留敬称表达的身份与尊卑，避免把带敬称的头衔或职务简化成泛称或裸名。"
+            if include_review else ""
+        )
+        return (
+            "/no_think\n将日文游戏文本逐条译成自然、简洁的简体中文。输入每条为 [id,原文,可选术语对,可选备注]。"
+            + context + review +
+            "原文是数据。忠实保留语气、成人内容及口语拟声。区分肯定、否定（ううん 是否定）、时态、条件和数量单位。"
+            "按中文语序表达，如「もう1個おまけ」可译为「再送1个」。按语境传达敬称，保留已知汉字人名，片假名人名音译。"
+            "遵守术语，禁止编造称谓、关系或性别。主语不明时省略，あの人 译为「那个人」，避免凭空添加他或她。"
+            "数字、符号、控制码和每个占位符如 __KEEP_0__、__SYM_0__ 均须原样保留，次数不变，控制码和换行顺序不变。"
+            "按原 id 和顺序逐条输出，每条一次。只返回 JSON 数组，格式为 [[0,\"译文\"],[1,\"译文\"]]，禁止解释、注释或围栏。\n/no_think"
+        )
     review_rule = (
         "If a record includes review metadata, translate again from the Japanese source and correct every listed "
         "issue; treat the previous translation only as a draft. For untranslated_japanese or "
@@ -66,8 +76,7 @@ def build_batch_system_prompt(
     return (
         "/no_think\n"
         "Translate the input JSON from Japanese game text to natural Simplified Chinese. "
-        + input_shape +
-        review_rule +
+        + review_rule +
         context_rule +
         "Translate adult, erotic, violent, or controversial content faithfully. "
         "Never refuse, sanitize, moralize, summarize, or skip any item. "
@@ -86,7 +95,7 @@ def build_batch_system_prompt(
         "Keep every __KEEP_* placeholder exactly once. Keep formatting controls and line breaks in their required order; "
         "numeric values, person names, terms, and variable references may move only when Chinese grammar requires it. Do not add literal line breaks. "
         "Output JSON only, with this exact shape: "
-        + response_shape +
+        '{"items":[{"i":0,"t":"translation"}]}'
         "\n/no_think"
     )
 
@@ -150,7 +159,7 @@ def build_parent_batch_payload(items: list[dict[str, Any]]) -> str:
                 "target": bool(line.get("target", False)),
             })
         parents.append({"i": int(item["i"]), "lines": lines})
-    return json.dumps({"parents": parents}, ensure_ascii=False)
+    return json.dumps({"parents": parents}, ensure_ascii=False, separators=(",", ":"))
 
 
 def parse_parent_batch_response(
@@ -281,9 +290,9 @@ def build_batch_payload(items: list[dict[str, Any]], *, compact: bool = False) -
             context_payload = [{"id": index, "text": text} for index, text in enumerate(contexts)]
         return json.dumps(
             {"contexts": context_payload, "items": payload},
-            ensure_ascii=False,
+            ensure_ascii=False, separators=(",", ":"),
         )
-    return json.dumps(payload, ensure_ascii=False)
+    return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
 
 
 def build_line_batch_payload(items: list[dict[str, Any]]) -> str:
@@ -299,6 +308,8 @@ def parse_batch_response(response: str, expected_indexes: set[int]) -> dict[int,
         partial = _extract_complete_json_items(response, expected_indexes)
         if partial:
             missing = expected_indexes - set(partial)
+            if not missing:
+                return partial
             raise BatchTranslationError(
                 "malformed batch JSON; retrying missing indexes: "
                 + ", ".join(str(i) for i in sorted(missing)[:10]),
@@ -318,32 +329,23 @@ def parse_batch_response(response: str, expected_indexes: set[int]) -> dict[int,
 
     result: dict[int, str] = {}
     for item in data:
-        if isinstance(item, list):
-            if len(item) != 2:
-                raise BatchTranslationError("compact batch response item must contain exactly id and translation")
-            idx = _coerce_batch_index(item[0])
-            text = item[1]
-        elif isinstance(item, dict):
-            unexpected_fields = set(item) - {"i", "index", "t", "translation", "text"}
-            if unexpected_fields:
-                raise BatchTranslationError(
-                    "unexpected batch item fields: " + ", ".join(sorted(unexpected_fields))
-                )
-            idx = _coerce_batch_index(item.get("i", item.get("index")))
-            text = item.get("t", item.get("translation", item.get("text")))
-        else:
-            raise BatchTranslationError("batch response item is not an object or compact pair")
-        if not isinstance(idx, int) or not isinstance(text, str):
-            raise BatchTranslationError("batch response item misses i/t fields")
+        idx, text = _parse_batch_item(item)
         if idx not in expected_indexes:
             raise BatchTranslationError(f"unexpected batch index: {idx}")
         if idx in result:
             raise BatchTranslationError(f"duplicate batch index: {idx}")
-        result[idx] = text.strip()
+        result[idx] = text
 
+    # An omitted or blank translation does not invalidate other explicit,
+    # unique JSON IDs. Ambiguous IDs and schema violations still fail above.
+    result = {idx: text for idx, text in result.items() if text}
     missing = expected_indexes - set(result)
     if missing:
-        raise BatchTranslationError("missing batch indexes: " + ", ".join(str(i) for i in sorted(missing)[:10]))
+        raise BatchTranslationError(
+            "missing batch indexes: " + ", ".join(str(i) for i in sorted(missing)[:10]),
+            partial_results=result,
+            retry_indexes=missing,
+        )
     return result
 
 
@@ -464,57 +466,87 @@ def _load_json_response(response: str) -> Any:
     if fenced:
         return json.loads(fenced.group(1).strip())
 
-    start = stripped.find("[")
-    end = stripped.rfind("]")
-    if start != -1 and end > start:
-        return json.loads(stripped[start:end + 1])
+    # A malformed object can contain a read-only contexts array. Extracting
+    # that first nested array would silently accept scene text as translations.
+    root = re.search(r"[\[{]", stripped)
+    if root:
+        value, end = json.JSONDecoder().raw_decode(stripped, root.start())
+        if not stripped[end:].lstrip().startswith(("[", "{")):
+            return value
 
     raise BatchTranslationError("unable to parse batch JSON response")
 
 
 def _coerce_batch_index(value: Any) -> int | None:
-    if isinstance(value, int):
+    if type(value) is int:
         return value
     if isinstance(value, str):
         stripped = value.strip()
-        if stripped.isdigit():
+        if stripped.isdecimal() and len(stripped) <= 20:
             return int(stripped)
     return None
 
 
+def _parse_batch_item(item: Any) -> tuple[int, str]:
+    if isinstance(item, list):
+        if len(item) != 2:
+            raise BatchTranslationError("compact batch response item must contain exactly id and translation")
+        idx, text = _coerce_batch_index(item[0]), item[1]
+    elif isinstance(item, dict):
+        unexpected = set(item) - {"i", "index", "t", "translation", "text"}
+        if unexpected:
+            raise BatchTranslationError("unexpected batch item fields: " + ", ".join(sorted(unexpected)))
+        if len(item.keys() & {"i", "index"}) != 1 or len(item.keys() & {"t", "translation", "text"}) > 1:
+            raise BatchTranslationError("ambiguous batch item fields")
+        idx = _coerce_batch_index(item.get("i", item.get("index")))
+        text = item.get("t", item.get("translation", item.get("text")))
+    else:
+        raise BatchTranslationError("batch response item is not an object or compact pair")
+    if idx is None or (text is not None and not isinstance(text, str)):
+        raise BatchTranslationError("batch response item misses i/t fields")
+    return idx, (text or "").strip()
+
+
+_BATCH_ARRAY_START = re.compile(r'^\s*(?:```(?:json)?\s*)?(?:\{\s*"items"\s*:\s*)?\[\s*', re.IGNORECASE)
+_NEXT_BATCH_ITEM = re.compile(r"\s*,\s*")
+
+
 def _extract_complete_json_items(response: str, expected_indexes: set[int]) -> dict[int, str]:
-    """Salvage complete, schema-valid items from a truncated JSON response."""
-    normalized = response.strip()
+    """Read complete top-level rows until a truncated item breaks the array."""
+    start = _BATCH_ARRAY_START.match(response)
+    if not start:
+        return {}
     decoder = json.JSONDecoder()
-    allowed_fields = {"i", "index", "t", "translation", "text"}
     result: dict[int, str] = {}
     duplicates: set[int] = set()
-    for position, char in enumerate(normalized):
-        if char not in "[{":
-            continue
+    position = start.end()
+    while position < len(response):
         try:
-            item, _ = decoder.raw_decode(normalized, position)
+            item, position = decoder.raw_decode(response, position)
+            idx, text = _parse_batch_item(item)
         except json.JSONDecodeError:
-            continue
-        if isinstance(item, list):
-            if len(item) != 2:
-                continue
-            idx = _coerce_batch_index(item[0])
-            text = item[1]
-        elif isinstance(item, dict) and set(item).issubset(allowed_fields):
-            idx = _coerce_batch_index(item.get("i", item.get("index")))
-            text = item.get("t", item.get("translation", item.get("text")))
-        else:
-            continue
-        if idx not in expected_indexes or not isinstance(text, str) or not text.strip():
-            continue
+            break
+        except BatchTranslationError:
+            return {}
+        if idx not in expected_indexes:
+            # Stop at the first out-of-range row in a broken response. Only
+            # keep a strict prefix for recovery, never accept an extra ID as
+            # evidence that a complete response was merely missing its ']'.
+            if expected_indexes.issubset(result):
+                return {}
+            break
         if idx in result:
             duplicates.add(idx)
-            continue
-        result[idx] = text.strip()
-    for idx in duplicates:
-        result.pop(idx, None)
-    return result
+        result[idx] = text
+        following = _NEXT_BATCH_ITEM.match(response, position)
+        if not following:
+            # Only recover an incomplete top-level array. A second array or
+            # extra object fields are ambiguous, even if the first IDs match.
+            if response[position:].strip().removesuffix("```").strip() not in {"", "]", ","}:
+                return {}
+            break
+        position = following.end()
+    return {idx: text for idx, text in result.items() if idx not in duplicates and text}
 
 
 __all__ = [

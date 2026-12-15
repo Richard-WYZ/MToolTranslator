@@ -135,7 +135,8 @@ Object.assign(context, {
     ensureCanReplaceFile: async () => canReplace,
     settingsTaskIsActive: () => context.state.taskStatus === "running",
     resetFile: () => { resets++; context.state.filePath = ""; context.state.sourceFilePath = ""; },
-    renderFile() {}, refreshExportState: async () => {}, refreshReviewCount: async () => {}, startPolling() {},
+    renderFile() {}, updateActionStates() {}, refreshExportState: async () => {}, refreshReviewCount: async () => {}, startPolling() {},
+    openReviewSearch: async options => pages.push(options.filter),
     navigate: page => pages.push(page), API: {
         get: async path => { calls.push(path); if (missing) throw new Error("File missing"); return {total_rows: 100, rows: []}; },
         post: async path => { calls.push(path); return {task_id: "resumed"}; },
@@ -144,7 +145,7 @@ Object.assign(context, {
 vm.runInContext(fs.readFileSync("ui/static/js/history.js", "utf8"), context);
 (async () => {
     const first = {file_path: "E:\\project\\work.json", project_display_name: "Alpha", file_name: "Game.json", completed: 25, total: 100, status: "stopped", file_exists: true};
-    const second = {file_path: "E:/done/work.json", project_display_name: "Beta", file_name: "Story.json", completed: 100, total: 100, status: "completed", review_queue_size: 2, file_exists: true};
+    const second = {file_path: "E:/done/work.json", project_display_name: "Beta", file_name: "Story.json", completed: 100, total: 100, status: "completed", review_queue_size: 2, review_required: 1, file_exists: true};
     const merged = context.mergeHistoryProjects([first], [first, second], [{file_path: "e:/project/work.json", status: "stopped"}]);
     assert.equal(merged.length, 2, "Recovery and history must share one canonical project row");
     assert.equal(merged.find(item => item.project_display_name === "Alpha").recoverable, true);
@@ -153,6 +154,7 @@ vm.runInContext(fs.readFileSync("ui/static/js/history.js", "utf8"), context);
     context.renderHistoryProjects();
     assert.equal((nodes["history-list"].innerHTML.match(/<article/g) || []).length, 2);
     assert.match(nodes["history-list"].innerHTML, /data-resume-path/);
+    assert.match(nodes["history-list"].innerHTML, /data-history-filter="required"/);
     assert.match(nodes["history-list"].innerHTML, /<details class="history-more">/);
     nodes["history-search"].value = "Story"; context.renderHistoryProjects();
     assert.ok(nodes["history-list"].innerHTML.includes("Beta"));
@@ -175,6 +177,10 @@ vm.runInContext(fs.readFileSync("ui/static/js/history.js", "utf8"), context);
     assert.equal(context.state.filePath, second.file_path);
     assert.equal(context.state.totalRows, 100);
     assert.equal(pages.at(-1), "review");
+    assert.equal(context.state.reopenedComplete, true);
+    assert.equal(await context.adoptHistoryFile(second.file_path, {filter: "required"}), true);
+    assert.equal(pages.at(-1), "required");
+    assert.equal(resets, 1);
     assert.ok(calls.every(path => !path.includes("cleanup") && !path.includes("clear")));
     assert.ok(!html.includes('id="btn-clear-history"'));
     assert.ok(!html.includes('id="recovery-list"'));

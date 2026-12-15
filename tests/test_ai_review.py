@@ -1102,7 +1102,14 @@ def test_ai_review_excludes_derived_parent_and_recomposes_it_after_leaf_fix(
 
     from app.services.ai_review_tasks import build_ai_review_items
     from app.services.review import load_review_context, matching_review_rows
+    from translation.review.report import build_review_report, write_review_report
 
+    write_review_report(str(source_path), output_path)
+    report = build_review_report(str(source_path), output_path)
+    assert report["summary"]["raw_review_queue_size"] == 2
+    assert report["summary"]["review_required"] == report["summary"]["review_queue_size"] == 1
+    session = next(s for s in checkpoint.list_translation_sessions() if s["file_path"] == str(source_path))
+    assert session["review_required"] == session["review_queue_size"] == 1
     context = load_review_context(str(source_path))
     assert matching_review_rows(context, "required") == [2]
     assert context["stats"]["required_review"] == 1

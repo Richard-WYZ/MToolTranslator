@@ -18,7 +18,7 @@ from translation.config import (
 QUALITY_PRIMARY_MODEL = "api:qwen3.7-plus"
 QUALITY_FAST_MODEL = "api:minimax-m3"
 PROFILE_NAMES = {
-    "quality_first": "联网 · 质量优先",
+    "quality_first": "默认方案",
     "single_model": "联网 · 单模型",
     "local": "本地 · Ollama",
     "custom": "高级 · 自定义路由",
@@ -69,23 +69,43 @@ def api_configuration_status() -> dict[str, Any]:
     key_env = str(cfg.get("api_key_env") or "THIRD_PARTY_API_KEY")
     key_configured = bool(cfg.get("api_key") or os.environ.get(key_env))
     style = str(cfg.get("style") or "openai")
-    from translation.models.providers import provider_preset
-    base_url_configured = bool(str(cfg.get("base_url") or "").strip()) or style == "opencode_go" or bool(provider_preset(str(cfg.get("preset") or "")).get("base_url"))
+    from translation.models.providers import allow_keyless_api, provider_preset
+    preset = str(cfg.get("preset") or style)
+    base_url = str(cfg.get("base_url") or provider_preset(preset).get("base_url") or "").strip()
+    base_url_configured = bool(base_url) or style == "opencode_go"
+    key_optional = allow_keyless_api(preset, base_url)
+    configured = base_url_configured and (key_optional or key_configured)
     return {
-        "configured": key_configured and base_url_configured,
+        "configured": configured,
+        "key_optional": key_optional,
         "key_configured": key_configured,
         "base_url_configured": base_url_configured,
         "style": style,
         "preset": str(cfg.get("preset") or style),
         "profile_id": str(cfg.get("profile_id") or "legacy"),
         "provider_name": str(provider_preset(str(cfg.get("preset") or style)).get("name") or "联网 API"),
-        "health": "configured" if key_configured and base_url_configured else "unconfigured",
+        "health": "configured" if configured else "unconfigured",
         "health_note": "模型列表来自配置；为避免产生用量，未发送推理请求。",
     }
 
 
 def _base_profile_config() -> dict[str, Any]:
     return deepcopy(batch_translation_config())
+
+
+def _configure_single_api(cfg: dict[str, Any]) -> None:
+    # Small batches bound the amount at risk on slow or truncated responses.
+    # Start below the adaptive ceiling and grow only on clean completions.
+    cfg.update({
+        "enabled": True, "protocol": "json", "line_for_short_only": True,
+        "json_batch_size": 20, "max_batch_chars": 1600,
+        "mtool_aligned_lines_enabled": True, "api_merge_small_batches": True,
+        "api_parallel_enabled": True, "api_event_driven_enabled": True,
+        "api_concurrency": min(4, max(1, int(cfg.get("api_adaptive_default_maximum", 10)))),
+        "api_adaptive_concurrency_enabled": True,
+        "api_model_routing_enabled": False, "api_fast_model": "", "api_quality_model": "",
+        "api_sensitive_routing_enabled": False, "api_sensitive_model": "", "api_sensitive_fallback_model": "",
+    })
 
 
 def resolve_execution_profile(
@@ -144,30 +164,11 @@ def resolve_execution_profile(
                 selected_model = canonical_model_id(model, "api") or configured_default_model()
                 if selected_model not in enabled_catalog:
                     selected_model = next(iter(sorted(enabled_catalog)), "api:")
-                cfg.update({
-                    "api_model_routing_enabled": False, "api_fast_model": "",
-                    "api_quality_model": "", "api_sensitive_routing_enabled": False,
-                    "api_sensitive_model": "", "api_sensitive_fallback_model": "",
-                })
+                _configure_single_api(cfg)
     elif profile == "single_model":
         if not selected_model.startswith("api:") or selected_model == "api:":
             raise HTTPException(status_code=400, detail="Online single-model profile requires an API model")
-        cfg.update({
-            "protocol": "json",
-            "line_for_short_only": True,
-            "json_batch_size": 40,
-            "max_batch_chars": 4000,
-            "api_parallel_enabled": True,
-            "api_event_driven_enabled": False,
-            "api_concurrency": 10,
-            "api_adaptive_concurrency_enabled": False,
-            "api_model_routing_enabled": False,
-            "api_fast_model": "",
-            "api_quality_model": "",
-            "api_sensitive_routing_enabled": False,
-            "api_sensitive_model": "",
-            "api_sensitive_fallback_model": "",
-        })
+        _configure_single_api(cfg)
     elif profile == "local":
         if not selected_model.startswith("ollama:") or selected_model == "ollama:":
             raise HTTPException(status_code=400, detail="Local profile requires an Ollama model")
@@ -190,6 +191,8 @@ def resolve_execution_profile(
             raise HTTPException(status_code=400, detail=f"Unsupported custom profile options: {', '.join(unknown)}")
         cfg.update({key: raw_options[key] for key in CUSTOM_OPTION_KEYS if key in raw_options})
         _validate_custom_config(cfg)
+        if "api_concurrency" in raw_options:
+            cfg["api_adaptive_default_maximum"] = cfg["api_concurrency"]
     elif profile == "checkpoint":
         checkpoint_batch = raw_options.get("batch_translation")
         if not isinstance(checkpoint_batch, dict):
@@ -336,7 +339,7 @@ def public_runtime_configuration(models: list[dict[str, Any]]) -> dict[str, Any]
                 "privacy": "local",
                 "available": bool(local_models),
                 "recommended": False,
-                "description": "文本只发送到本机 Ollama；速度与质量取决于本地模型和硬件。",
+                "description": "文本发送到所选 Ollama 服务，使用云模型时会联网。",
             },
             {
                 "id": "custom",

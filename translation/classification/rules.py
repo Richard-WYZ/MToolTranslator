@@ -3,7 +3,9 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from translation.protection.runtime import transform_visible_text
 from translation.quality.rules import (
+    TARGET_SCRIPT_RE,
     apply_fixed_translations,
     english_residue,
     exact_fixed_translation,
@@ -15,8 +17,8 @@ from translation.quality.refusal import has_japanese
 
 
 SHORT_LABEL_MAX_CHARS = 40
-CLASSIFICATION_VERSION = "classification-v9-mixed-kana-aliases"
-SOURCE_JAPANESE_RE = re.compile("[\\u3041-\\u309f\\u30a1-\\u30fa\\u30fd-\\u30ff\\u3400-\\u4dbf\\u4e00-\\u9fff]")
+CLASSIFICATION_VERSION = "classification-v10-game-fields-halfwidth"
+SOURCE_JAPANESE_RE = TARGET_SCRIPT_RE
 PURE_CJK_RE = re.compile(r"^[\u3400-\u4dbf\u4e00-\u9fff\u3005\u3006\u3024]+$")
 LONG_FORM_MARKERS = ("\u3002", "\u300c", "\u300d", "\u300e", "\u300f")
 JAPANESE_NUMERIC_ORDINAL_RE = re.compile(
@@ -57,14 +59,13 @@ def looks_like_short_label(text: str) -> bool:
 
 def normalize_model_source(text: str) -> str:
     """Pretranslate unambiguous Japanese ordinal syntax before model token protection."""
-    return JAPANESE_NUMERIC_ORDINAL_RE.sub(
-        lambda match: (
-            "\u7b2c"
-            + match.group("number")
-            + CHINESE_ORDINAL_COUNTERS[match.group("counter")]
-        ),
-        text,
-    )
+    if not JAPANESE_NUMERIC_ORDINAL_RE.search(text):
+        return text
+
+    def ordinal(match: re.Match[str]) -> str:
+        return "第" + match["number"] + CHINESE_ORDINAL_COUNTERS[match["counter"]]
+
+    return transform_visible_text(text, lambda part: JAPANESE_NUMERIC_ORDINAL_RE.sub(ordinal, part))
 
 
 def deterministic_translation(text: str, glossary: Any | None = None) -> str:

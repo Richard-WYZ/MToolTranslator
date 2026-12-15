@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from typing import Any, Callable
 
+from translation.checkpoint import manual_review_matches
+
 
 def collect_json_batch_window(
     *,
@@ -36,13 +38,19 @@ def collect_json_batch_window(
     total_chars = 0
     idx = start_idx
     while idx < len(translated_items) and len(candidates) < batch_size:
+        # A resource-only file may have no model rows to end this window.
+        # Yield periodically so both workflows can journal the buffered work.
+        if idx > start_idx and progress_records is not None and len(progress_records) >= 1000:
+            break
         check_control_flags()
         key, value = translated_items[idx]
         current_source = source_text(key, value, mtool)
-        if composition_plan is not None and composition_plan.is_composed_parent(idx):
+        cp_entry = completed.get((idx, 0))
+        manual = manual_review_matches(cp_entry, current_source)
+        if not manual and composition_plan is not None and composition_plan.is_composed_parent(idx):
             idx += 1
             continue
-        if not current_source.strip():
+        if not manual and not current_source.strip():
             translated_items[idx] = (key, current_source)
             save_or_buffer_progress(
                 file_path,
@@ -63,10 +71,9 @@ def collect_json_batch_window(
             idx += 1
             continue
 
-        cp_entry = completed.get((idx, 0))
-        if is_completed_entry(cp_entry, current_source):
+        if manual or is_completed_entry(cp_entry, current_source):
             translated = cp_entry.get("translated", current_source)
-            deterministic = deterministic_translation(current_source)
+            deterministic = "" if manual else deterministic_translation(current_source)
             if deterministic and (deterministic != translated or cp_entry.get("issues")):
                 translated = deterministic
                 save_or_buffer_progress(
@@ -184,7 +191,8 @@ def collect_json_batch_candidates(
     while idx < len(translated_items) and len(candidates) < batch_size:
         key, value = translated_items[idx]
         current_source = source_text(key, value, mtool)
-        if not current_source.strip() or is_completed_entry(completed.get((idx, 0)), current_source):
+        cp_entry = completed.get((idx, 0))
+        if not current_source.strip() or manual_review_matches(cp_entry, current_source) or is_completed_entry(cp_entry, current_source):
             break
         if deterministic_translation(current_source):
             break

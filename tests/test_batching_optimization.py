@@ -2169,7 +2169,7 @@ def test_review_report_contains_only_explicit_review_queue(monkeypatch, tmp_path
 
     import translation.review.report as report
 
-    monkeypatch.setattr(report.checkpoint, "load_checkpoint", lambda _file_path: {
+    monkeypatch.setattr(report.checkpoint, "load_checkpoint", lambda _file_path, *, share_model_configuration: {
         "model": "api:quality",
         "prompt_version": "prompt-a",
         "glossary_version": "terms-a",
@@ -2202,11 +2202,6 @@ def test_review_report_contains_only_explicit_review_queue(monkeypatch, tmp_path
             },
         },
     })
-    monkeypatch.setattr(
-        report,
-        "build_review_summary",
-        lambda _file_path: type("Summary", (), {"as_dict": lambda self: {"review_queue_size": 3}})(),
-    )
     output = tmp_path / "game.translated.json"
 
     report_path = report.write_review_report("game.json", str(output))
@@ -2215,6 +2210,7 @@ def test_review_report_contains_only_explicit_review_queue(monkeypatch, tmp_path
     assert report_path == str(tmp_path / "game.translated.review.json")
     assert payload["summary"]["review_queue_size"] == 2
     assert payload["summary"]["raw_review_queue_size"] == 3
+    assert payload["summary"]["review_required"] == 1
     assert payload["summary"]["derived_review_entries"] == 1
     assert [item["entry_id"] for item in payload["items"]] == ["1_0", "2_0"]
     assert payload["items"][0]["issues"][0]["type"] == "term_preservation"
@@ -2660,7 +2656,7 @@ def test_compact_json_batch_uses_stable_ids_and_compact_terms():
         [0, "\u653b\u6483"],
         [1, "\u30d5\u30a3\u30fc\u30cd\u69d8", [["\u30d5\u30a3\u30fc\u30cd", "\u83f2\u59ae"]]],
     ]
-    assert '[[0,"translation"],[1,"translation"]]' in str(observed["prompt"])
+    assert '[[0,"译文"],[1,"译文"]]' in str(observed["prompt"])
     assert translated == {0: "\u653b\u51fb", 1: "\u83f2\u59ae\u5927\u4eba"}
 
 
@@ -2699,8 +2695,9 @@ def test_compact_json_quality_retry_carries_previous_draft_and_issue_types():
             "issues": ["honorific_rendering_review"],
         },
     ]]
-    assert "correct every listed issue" in str(observed["prompt"])
-    assert "do not reduce an honorific-bearing title or role" in str(observed["prompt"])
+    assert "逐项修复 issues" in str(observed["prompt"])
+    assert "保留敬称表达的身份与尊卑" in str(observed["prompt"])
+    assert "避免把带敬称的头衔或职务简化成泛称或裸名" in str(observed["prompt"])
     assert translated == {0: "\u672c\u5927\u7237\u5f88\u6e29\u67d4"}
 
 

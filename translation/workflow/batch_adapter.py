@@ -139,8 +139,7 @@ def batch_translate_call(
 
 
 def translate_api_batch_job(pipeline: TranslationPipeline, job: BatchJob) -> dict[int, str]:
-    batch_cfg = pipeline._batch_translation_config()
-    batch_options = job.options or default_batch_options(batch_cfg)
+    batch_options = job.options or default_batch_options(pipeline._batch_translation_config())
     return pipeline._translate_json_candidate_batch_raw(job.candidates, batch_options, job.protocol, model=job.model)
 
 
@@ -175,6 +174,7 @@ def translate_candidates_for_pipeline(
         model=model,
         translate_raw=pipeline._translate_json_candidate_batch_raw,
         finish_candidate=pipeline._finish_batch_translation,
+        check_stop=pipeline._check_control_flags,
         fallback_candidate=lambda candidate, exc: translate_single_candidate_after_batch_failure(
             pipeline,
             candidate,

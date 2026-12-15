@@ -41,6 +41,10 @@ def ollama_host() -> str:
     return str(config.DEFAULT_CONFIG.get("ollama_host", "http://localhost:11434"))
 
 
+def ollama_manual_models() -> list[str]:
+    return list(config.DEFAULT_CONFIG.get("ollama_manual_models", []))
+
+
 def disabled_models(provider: str) -> list[str]:
     """Return disabled model names without provider prefixes."""
     selected = str(provider or "").strip().lower()
@@ -113,6 +117,7 @@ __all__ = [
     "fallback_prompt_names",
     "model_provider",
     "ollama_host",
+    "ollama_manual_models",
     "output_constraints",
     "set_default_model",
     "set_fallback_models",

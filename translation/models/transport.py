@@ -14,6 +14,15 @@ from typing import Any, Iterator
 
 import requests
 
+from translation.models.providers import is_loopback_http_url
+
+
+class ModelConfigurationError(RuntimeError):
+    """The current endpoint, credential or local model needs configuration."""
+
+    retryable = False
+    configuration_error = True
+
 
 @dataclass(eq=False)
 class _SessionScope:
@@ -79,8 +88,19 @@ def connection_scope() -> Iterator[_SessionScope]:
         scope.close()
 
 
+def _use_explicit_headers(request: requests.PreparedRequest) -> requests.PreparedRequest:
+    """Keep Requests from replacing the selected credential via the user's .netrc."""
+    return request
+
+
 def request(provider: str, method: str, url: str, **kwargs: Any) -> requests.Response:
     """Issue a request through the active scope, or legacy requests helpers."""
+    if is_loopback_http_url(url):
+        # A loopback call stays local even when a system proxy is enabled.
+        kwargs["proxies"] = {"http": "", "https": "", "all": ""}
+        kwargs["allow_redirects"] = False
+    if kwargs.get("allow_redirects") is False:
+        kwargs.setdefault("auth", _use_explicit_headers)
     scope = _current_scope.get()
     if scope is None:
         return getattr(requests, method)(url, **kwargs)
@@ -88,4 +108,4 @@ def request(provider: str, method: str, url: str, **kwargs: Any) -> requests.Res
     return getattr(session, method)(url, **kwargs)
 
 
-__all__ = ["connection_scope", "request"]
+__all__ = ["ModelConfigurationError", "connection_scope", "request"]

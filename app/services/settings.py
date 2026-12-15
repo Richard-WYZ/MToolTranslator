@@ -16,12 +16,16 @@ from fastapi import HTTPException
 from app.services.model_status import public_model_statuses, record_model_test
 from common.config_paths import runtime_env_path
 from translation import settings as translation_settings
-from translation.models.providers import PROVIDER_PRESETS, profile_env_values, provider_preset, saved_api_profiles
+from translation.models.providers import (
+    PROVIDER_PRESETS, allow_keyless_api, normalize_api_base_url,
+    profile_env_values, provider_preset, saved_api_profiles,
+)
 from translation.config import (
     default_model,
     disabled_models,
     model_provider,
     ollama_host,
+    ollama_manual_models,
     third_party_api_config,
 )
 
@@ -43,6 +47,7 @@ EDITABLE_ENV_KEYS = (
     "THIRD_PARTY_API_DISABLE_THINKING",
     "OLLAMA_HOST",
     "OLLAMA_DISABLED_MODELS",
+    "OLLAMA_MANUAL_MODELS",
     "OPENCODE_GO", "OPENCODE_GO_BASE_URL", "OPENCODE_GO_API_KEY", "OPENCODE_GO_MODELS",
 )
 ACTIVE_TASK_STATES = {
@@ -128,6 +133,7 @@ def public_settings() -> dict[str, Any]:
             "protocol_mode": str(api.get("protocol_mode") or "auto"),
             "model_endpoints": dict(api.get("model_endpoints") or {}),
             "catalog_source": catalog_source,
+            "key_optional": allow_keyless_api(str(api.get("preset") or ""), str(api.get("base_url") or "")),
             "api_key_configured": bool(
                 os.environ.get("THIRD_PARTY_API_KEY") or api.get("api_key")
             ),
@@ -138,6 +144,7 @@ def public_settings() -> dict[str, Any]:
         "ollama": {
             "host": ollama_host(),
             "disabled_models": disabled_models("ollama"),
+            "manual_models": ollama_manual_models(),
         },
         "file": {
             "path": str(path),
@@ -156,6 +163,27 @@ def _validate_value(name: str, value: Any) -> str:
     if "\n" in rendered or "\r" in rendered or "\x00" in rendered:
         raise HTTPException(status_code=400, detail=f"{name} contains an invalid line break")
     return rendered
+
+
+def validate_endpoint(value: str, *, preset: str = "") -> str:
+    """Accept a service base or pasted API endpoint. Keep credentials out of URLs."""
+    raw = _validate_value("服务地址", value)
+    if not raw:
+        return ""
+    try:
+        parsed = urlparse(raw)
+        if (parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username is not None
+                or parsed.password is not None or parsed.query or parsed.fragment or parsed.port == 0
+                or "\\" in raw or any(c.isspace() for c in raw)):
+            raise ValueError
+    except ValueError as exc:
+        raise HTTPException(400, "请填写完整的 HTTP(S) 服务地址，密钥请单独填写") from exc
+    if preset == "ollama":
+        return re.sub(r"/api(?:/tags|/chat|/generate)?$", "", raw.rstrip("/"), flags=re.I)
+    base = normalize_api_base_url(raw)
+    if preset in {"lmstudio", "local_openai", "magpie"} and not urlparse(base).path.strip("/"):
+        return base.rstrip("/") + "/v1"
+    return base
 
 
 def _saved_profiles(values: dict[str, str]) -> tuple[list[dict[str, Any]], str]:
@@ -263,9 +291,8 @@ def save_settings(payload: Any, tasks: MutableMapping[str, Any]) -> dict[str, An
     ollama_url = _validate_value("ollama.host", payload.ollama_host)
     if not ollama_url:
         raise HTTPException(status_code=400, detail="ollama.host is required")
-    for name, url in (("api.base_url", base_url), ("ollama.host", ollama_url)):
-        if url and urlparse(url).scheme not in {"http", "https"}:
-            raise HTTPException(status_code=400, detail=f"{name} must be an HTTP(S) URL")
+    base_url = validate_endpoint(base_url, preset=preset)
+    ollama_url = validate_endpoint(ollama_url, preset="ollama")
     model_values = [
         _validate_value("api.models", item).removeprefix("api:")
         for item in payload.api_models
@@ -350,7 +377,19 @@ def save_settings(payload: Any, tasks: MutableMapping[str, Any]) -> dict[str, An
             raise HTTPException(status_code=400, detail="A replacement API key is required")
     elif secret_action == "clear":
         secret = ""
+    elif secret and previous_profile:
+        previous_base = previous_profile.get("base_url") or provider_preset(previous_profile.get("preset", "")).get("base_url")
+        if previous_base and urlparse(previous_base)[:2] != urlparse(base_url)[:2]:
+            raise HTTPException(409, "服务主机已变化，请新增提供商并单独填写密钥，原配置已保留")
 
+    manual = getattr(payload, "ollama_manual_models", None)
+    if ollama_url.rstrip("/") != ollama_host().rstrip("/"):
+        manual = []
+    elif manual is None:
+        manual = ollama_manual_models()
+    manual = list(dict.fromkeys(_validate_value("ollama_manual_models", name).removeprefix("ollama:") for name in manual))
+    if any(not name or "," in name or len(name) > 512 for name in manual):
+        raise HTTPException(400, "请填写有效的 Ollama 模型 ID")
     updates = {
         "MODEL_PROVIDER": provider,
         "THIRD_PARTY_API_STYLE": style,
@@ -367,6 +406,7 @@ def save_settings(payload: Any, tasks: MutableMapping[str, Any]) -> dict[str, An
         "THIRD_PARTY_API_DISABLE_THINKING": _bool_text(payload.disable_thinking),
         "OLLAMA_HOST": ollama_url,
         "OLLAMA_DISABLED_MODELS": ",".join(disabled_ollama),
+        "OLLAMA_MANUAL_MODELS": ",".join(manual),
     }
     profile_name = _validate_value("api_profile_name", getattr(payload, "api_profile_name", ""))
     profile = {

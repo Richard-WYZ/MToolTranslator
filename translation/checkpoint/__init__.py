@@ -1,6 +1,6 @@
 """Checkpoint persistence and resume helpers."""
 
-from typing import Any
+from typing import Any, Callable
 
 from translation.checkpoint import store as _store
 from translation.checkpoint.context import build_prompt_version, build_resume_model_configuration, stable_fingerprint
@@ -35,6 +35,8 @@ def _sync_checkpoint_dir() -> None:
 normalize_status = _store.normalize_status
 is_completed_status = _store.is_completed_status
 is_completed_entry = _store.is_completed_entry
+is_derived_composition_review = _store.is_derived_composition_review
+manual_review_matches = _store.manual_review_matches
 is_resumable_entry = _store.is_resumable_entry
 
 
@@ -53,9 +55,9 @@ def get_checkpoint_journal_path(file_path: str) -> str:
     return _store.get_checkpoint_journal_path(file_path)
 
 
-def load_checkpoint(file_path: str) -> dict[str, Any]:
+def load_checkpoint(file_path: str, *, share_model_configuration: bool = False) -> dict[str, Any]:
     _sync_checkpoint_dir()
-    return _store.load_checkpoint(file_path)
+    return _store.load_checkpoint(file_path, share_model_configuration=share_model_configuration)
 
 
 def save_checkpoint(file_path: str, data: dict[str, Any]) -> None:
@@ -68,14 +70,24 @@ def init_checkpoint(*args: Any, **kwargs: Any) -> dict[str, Any]:
     return _store.init_checkpoint(*args, **kwargs)
 
 
+def initialize_import(
+    file_path: str, records: list[dict[str, Any]], *, write_output: Callable[[], None],
+) -> dict[str, Any]:
+    _sync_checkpoint_dir()
+    return _store.initialize_import(file_path, records, write_output=write_output)
+
+
 def set_token_usage(file_path: str, token_usage: dict[str, Any]) -> None:
     _sync_checkpoint_dir()
     _store.set_token_usage(file_path, token_usage)
 
 
-def set_glossary_version(file_path: str, glossary_version: str, *, update_entries: bool = False) -> None:
+def set_glossary_version(
+    file_path: str, glossary_version: str, *,
+    update_entries: bool = False, token_usage: dict[str, Any] | None = None,
+) -> None:
     _sync_checkpoint_dir()
-    _store.set_glossary_version(file_path, glossary_version, update_entries=update_entries)
+    _store.set_glossary_version(file_path, glossary_version, update_entries=update_entries, token_usage=token_usage)
 
 
 def save_progress(*args: Any, **kwargs: Any) -> None:
@@ -88,9 +100,21 @@ def save_progress_many(file_path: str, records: list[dict[str, Any]]) -> None:
     _store.save_progress_many(file_path, records)
 
 
-def load_progress(file_path: str) -> dict[tuple[int, int], dict[str, Any]]:
+def commit_progress_batch(
+    file_path: str,
+    records: list[dict[str, Any]],
+    *,
+    write_output: Callable[[], None] | None = None,
+) -> dict[str, dict[str, Any]]:
     _sync_checkpoint_dir()
-    return _store.load_progress(file_path)
+    return _store.commit_progress_batch(file_path, records, write_output=write_output)
+
+
+def load_progress(
+    file_path: str, *, share_model_configuration: bool = False,
+) -> dict[tuple[int, int], dict[str, Any]]:
+    _sync_checkpoint_dir()
+    return _store.load_progress(file_path, share_model_configuration=share_model_configuration)
 
 
 def get_entry(file_path: str, row: int, col: int) -> dict[str, Any] | None:
@@ -166,6 +190,7 @@ __all__ = [
     "LEGACY_STATUS_MAP",
     "VERSION",
     "clear_checkpoint",
+    "commit_progress_batch",
     "build_prompt_version",
     "build_resume_model_configuration",
     "get_checkpoint_path",
@@ -175,7 +200,9 @@ __all__ = [
     "get_total_count",
     "get_translated_count",
     "init_checkpoint",
+    "initialize_import",
     "is_completed_entry",
+    "is_derived_composition_review",
     "is_resumable_entry",
     "is_completed_status",
     "is_translated",
@@ -183,6 +210,7 @@ __all__ = [
     "load_checkpoint",
     "load_progress",
     "list_translation_sessions",
+    "manual_review_matches",
     "merge_checkpoints",
     "normalize_status",
     "save_checkpoint",

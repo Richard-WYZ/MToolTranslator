@@ -1,0 +1,25 @@
+.quick-panel { padding: 19px 20px; }
+.quick-heading, .quick-actions, .connection-feedback, .setup-actions {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+}
+.quick-heading { justify-content: space-between; margin-bottom: 14px; }
+.quick-heading h2 { margin: 0; font-size: 16px; }
+.quick-actions { flex-wrap: wrap; }
+.quick-actions .btn { flex: 1 1 auto; min-height: 39px; }
+.quick-actions .btn-secondary { color: var(--ink); }
+.quick-actions .btn-secondary:hover { color: var(--primary); }
+.connection-feedback { margin-top: 13px; color: var(--muted); font-size: 13px; flex-wrap: wrap; }
+.connection-feedback[data-kind="error"] { color: #b42318; }
+.connection-feedback[data-kind="success"] { color: #0e735c; }
+.connection-feedback[data-kind="warning"] { color: #935203; }
+#connection-message { flex: 1 1 260px; overflow-wrap: anywhere; }
+#connection-setup { margin-top: 16px; border-top: 1px solid var(--line); padding-top: 16px; }
+#setup-inputs { min-width: 0; border: 0; padding: 0; margin: 0; }
+#setup-help { flex: 1; }
+.setup-actions, .current-catalog { margin-top: 14px; }
+#settings-form .settings-advanced > .settings-form-grid { padding-bottom: 14px; }
+#settings-active-provider[hidden] { display: none; }
+#settings-connect-note:empty { display: none; }
+#settings-provider, #settings-default-model, #settings-api-profile { min-width: 0; }

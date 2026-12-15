@@ -80,6 +80,7 @@ class SettingsUpdateRequest(BaseModel):
     disabled_api_models: List[str] = []
     api_model_protocols: Dict[str, str] = {}
     disabled_ollama_models: List[str] = []
+    ollama_manual_models: Optional[List[str]] = None
     default_model: str
     disable_thinking: bool = True
     ollama_host: str = "http://localhost:11434"
@@ -141,6 +142,11 @@ class DesktopImportRequest(BaseModel):
     source_token: str
 
 
+class ExistingTranslationsRequest(BaseModel):
+    session_id: str
+    file_path: str
+
+
 class ReviewSaveRequest(BaseModel):
     file_path: str
     row: int
@@ -162,12 +168,22 @@ class AIReviewRequest(BaseModel):
     rows: List[int] = Field(default_factory=list)
     filter: str = "issues"
     query: str = ""
-    search_scope: Literal["both", "source", "target"] = "both"
+    search_scope: Literal["both", "source", "target", "reason"] = "both"
     review_model: Optional[str] = "auto"
     verifier_model: Optional[str] = "auto"
     sensitive_model: Optional[str] = "auto"
     auto_apply: bool = True
     auto_retry: bool = True
+
+
+class ReviewRetryRequest(BaseModel):
+    file_path: str
+    model: str
+    scope: Literal["required", "selected", "filter"] = "required"
+    rows: List[int] = Field(default_factory=list)
+    filter: str = "required"
+    query: str = ""
+    search_scope: Literal["both", "source", "target", "reason"] = "both"
 
 
 class AIReviewActionRequest(BaseModel):

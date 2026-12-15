@@ -163,6 +163,79 @@ assert.match(nodes["editor-target-matches"].innerHTML, /<mark>译文<\/mark>/);
 ''')
 
 
+def test_windows_newlines_keep_the_original_baseline_and_confirmation_is_one_write():
+    run_ui(r'''
+backendItems[0].columns[0].translated = "你好\r\n世界";
+seed();
+nodes["editor-target"].value = "你好\n世界";
+assert.equal(context.captureReviewDraft(), null);
+await context.flushReviewDraft();
+assert.equal(posts.length, 0);
+nodes["editor-target"].value = "你好\n旅行者";
+context.captureReviewDraft();
+await context.saveReview("accept");
+assert.equal(posts.length, 1);
+assert.equal(posts[0].body.action, "accept");
+assert.equal(posts[0].body.expected_translation, "你好\r\n世界");
+assert.equal(context.state.review.selectedRow, 1);
+''')
+
+
+def test_jump_outside_filter_opens_the_requested_line_in_the_full_file():
+    run_ui(r'''
+seed();
+context.state.review.query = "原文甲";
+context.state.review.filter = "required";
+customGet = async url => {
+    if (url.startsWith("/review/jump")) return {found: false, all_offset: 0};
+    assert.ok(url.includes("filter=all"));
+    return {items: structuredClone(backendItems), matched_total: 2, offset: 0};
+};
+await context.jumpToReviewRow(1);
+assert.equal(context.state.review.query, "");
+assert.equal(context.state.review.selectedRow, 1);
+assert.equal(nodes["editor-row"].textContent, "第 2 行");
+''')
+
+
+def test_search_highlights_original_width_and_clears_missing_results():
+    run_ui(r'''
+seed();
+context.state.review.query = "ガラス";
+assert.equal(context.reviewHighlighted("<ｶﾞﾗｽ>", "source"), "&lt;<mark>ｶﾞﾗｽ</mark>&gt;");
+context.state.review.query = "abc";
+assert.equal(context.reviewHighlighted("ＡＢＣ", "target"), "<mark>ＡＢＣ</mark>");
+customGet = async () => ({items: [], matched_total: 0, offset: 30, stats: {required_review: 0}});
+await context.loadReviewList(30);
+assert.equal(context.state.review.offset, 0);
+assert.equal(context.state.review.editorRow, null);
+assert.equal(nodes["editor-target"].value, "");
+assert.equal(nodes["nav-review-count"].hidden, true);
+''')
+
+
+def test_terminal_refresh_loads_once_and_avoids_replacing_typing_in_flight():
+    run_ui(r'''
+seed();
+vm.runInContext(fs.readFileSync("ui/static/js/translate.js", "utf8"), context);
+context.state.workspaceRefreshAt = Date.now();
+const progress = {status: "completed", workspace_revision: 42};
+let resolveList;
+customGet = async () => new Promise(resolve => { resolveList = resolve; });
+const request = context.refreshVisibleWorkspaceDuringTranslation(progress, true);
+await new Promise(resolve => setImmediate(resolve));
+assert.equal(gets.length, 1);
+assert.ok(gets[0].startsWith("/review/list"));
+context.document.activeElement = nodes["editor-target"];
+nodes["editor-target"].value = "正在编辑";
+resolveList({items: [], matched_total: 0, offset: 0, stats: {required_review: 8}});
+await request;
+assert.equal(nodes["editor-target"].value, "正在编辑");
+assert.equal(context.state.review.stats.required_review, 8);
+assert.equal(posts.length, 0);
+''')
+
+
 def test_stale_search_results_cannot_replace_the_current_query():
     run_ui(r'''
 seed();
@@ -358,6 +431,31 @@ seed();
 assert.equal(nodes["editor-target"].value,"译文甲","Recovery must not replace a newer saved translation");
 assert.equal(await context.flushReviewDraft(),true);
 assert.equal(posts.length,0,"A stale native copy must never be auto-applied on blur");
+assert.equal(nodes["draft-conflict"].hidden, false);
+assert.equal(nodes["draft-conflict-text"].textContent, "清除失败后残留的旧稿");
+await context.resolveDraftConflict(false);
+assert.equal(nodes["draft-conflict"].hidden, true);
+assert.equal(context.reviewDrafts.size, 0);
+assert.equal(posts.length, 0);
+''')
+
+
+def test_recovered_draft_is_available_before_first_list_load_and_only_applies_explicitly():
+    run_ui(r'''
+storage.set("lgt.reviewDrafts", JSON.stringify([
+    {path:filePath,row:0,text:"本机待恢复草稿",original:"原文甲",base_text:"旧译文"}
+]));
+context.initReviewWorkspace();
+await context.loadReviewList(0);
+assert.equal(posts.length,0);
+assert.equal(nodes["editor-target"].value, "译文甲");
+assert.equal(nodes["draft-conflict"].hidden, false);
+await context.resolveDraftConflict(true);
+assert.equal(posts.length,1);
+assert.equal(posts[0].body.expected_translation,"译文甲");
+assert.equal(posts[0].body.action,"draft");
+assert.equal(posts[0].body.text,"本机待恢复草稿");
+assert.equal(context.reviewDrafts.size,0);
 ''')
 
 

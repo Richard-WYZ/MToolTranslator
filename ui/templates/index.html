@@ -3,53 +3,63 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <meta name="theme-color" content="#111827">
+    <meta name="theme-color" content="#2355B5">
     <title>MTool 汉化工具</title>
-    <link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 64 64%22><rect width=%2264%22 height=%2264%22 rx=%2216%22 fill=%22%23111827%22/><path d=%22M17 20h30v7H35v20h-7V27H17z%22 fill=%22%23fff%22/></svg>">
+    <link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 64 64%22><rect width=%2264%22 height=%2264%22 rx=%2216%22 fill=%22%232355B5%22/><path d=%22M17 20h30v7H35v20h-7V27H17z%22 fill=%22%23fff%22/></svg>">
     <link rel="stylesheet" href="/static/css/base.css">
     <link rel="stylesheet" href="/static/css/translate.css">
     <link rel="stylesheet" href="/static/css/workspaces.css">
-    <link rel="stylesheet" href="/static/css/responsive.css">
+    <link rel="stylesheet" href="/static/css/connections.css">
     <link rel="stylesheet" href="/static/css/review-workspace.css">
     <link rel="stylesheet" href="/static/css/simple-workflow.css">
+    <link rel="stylesheet" href="/static/css/responsive.css">
 </head>
 <body>
+<svg xmlns="http://www.w3.org/2000/svg" width="0" height="0" aria-hidden="true" class="icon-library">
+    <symbol id="icon-refresh" viewBox="0 0 24 24"><path d="M20 6v5h-5M4 18v-5h5M4.6 8a8.3 8.3 0 0 1 15.1 2M4.3 14a8.3 8.3 0 0 0 15.1 2"/></symbol>
+    <symbol id="icon-next" viewBox="0 0 24 24"><path d="m9 5 7 7-7 7"/></symbol>
+    <symbol id="icon-prev" viewBox="0 0 24 24"><path d="m15 5-7 7 7 7"/></symbol>
+    <symbol id="icon-close" viewBox="0 0 24 24"><path d="m6 6 12 12M6 18 18 6"/></symbol>
+    <symbol id="icon-search" viewBox="0 0 24 24"><path d="M18 10.5a7.5 7.5 0 1 1-15 0 7.5 7.5 0 1 1 15 0ZM16 16l5 5"/></symbol>
+    <symbol id="icon-enter" viewBox="0 0 24 24"><path d="M20 5v10H4m6-6-6 6 6 6"/></symbol>
+    <symbol id="icon-settings" viewBox="0 0 24 24"><path d="M4 6h4m4 0h8M4 18h8m4 0h4M4 12h10m4 0h2M12 6a2 2 0 1 1-4 0 2 2 0 1 1 4 0Zm6 6a2 2 0 1 1-4 0 2 2 0 1 1 4 0Zm-2 6a2 2 0 1 1-4 0 2 2 0 1 1 4 0Z"/></symbol>
+    <symbol id="icon-save" viewBox="0 0 24 24"><path d="M4 3h13l4 4v14H3V3h1Zm3 0v6h9V3M7 21v-7h10v7"/></symbol>
+    <symbol id="icon-download" viewBox="0 0 24 24"><path d="M4 15v5h16v-5M12 3v12m-5-5 5 5 5-5"/></symbol>
+    <symbol id="icon-pause" viewBox="0 0 24 24"><path d="M8 5v14M16 5v14"/></symbol>
+    <symbol id="icon-play" viewBox="0 0 24 24"><path d="M7 4v16l13-8Z"/></symbol>
+</svg>
 <div class="app-shell">
-    <aside class="sidebar">
-        <div class="brand">
-            <span class="brand-mark">译</span>
-            <div>
+    <header class="app-header">
+        <div class="app-header-inner">
+            <a href="#translate" class="brand" aria-label="MTool 汉化工具首页">
+                <span class="brand-mark" aria-hidden="true">译</span>
                 <strong>MTool 汉化工具</strong>
-                <span>MTool 日文游戏汉化与复核</span>
-            </div>
-        </div>
-        <nav class="nav-list" aria-label="主导航">
-            <a href="#translate" data-page="translate"><span class="nav-glyph">T</span><span>翻译任务</span></a>
-            <a href="#review" data-page="review"><span class="nav-glyph">Q</span><span>原文与译文</span><b id="nav-review-count" class="nav-count" hidden>0</b></a>
-            <a href="#glossary" data-page="glossary"><span class="nav-glyph">G</span><span>术语库</span></a>
-            <a href="#history" data-page="history"><span class="nav-glyph">H</span><span>项目历史</span></a>
-            <a href="#settings" data-page="settings"><span class="nav-glyph">S</span><span>设置</span></a>
-        </nav>
-        <div class="sidebar-footer">
-            <div class="server-state">
+            </a>
+            <nav class="nav-list" aria-label="主导航">
+                <a href="#translate" data-page="translate">翻译任务</a>
+                <a href="#review" data-page="review">原文与译文 <b id="nav-review-count" class="nav-count" title="查看翻译失败的条目" hidden>0</b></a>
+                <a href="#glossary" data-page="glossary">术语库</a>
+                <a href="#history" data-page="history">项目历史</a>
+                <a href="#settings" data-page="settings">设置</a>
+            </nav>
+            <div class="server-state" role="status">
                 <i class="status-dot" id="server-dot"></i>
-                <div>
-                    <span id="server-status">正在连接服务</span>
-                    <small id="server-detail" hidden></small>
-                </div>
+                <span id="server-status">正在连接服务</span>
             </div>
         </div>
-    </aside>
+    </header>
 
-    <main class="main">
+    <main class="main" data-page="translate">
         <header class="topbar">
-            <div>
-                <p class="eyebrow" id="page-eyebrow">TRANSLATION WORKSPACE</p>
+            <div class="page-heading">
                 <h1 id="page-title">翻译任务</h1>
+                <span id="page-context" class="page-context">日语 → 简体中文</span>
             </div>
             <div class="topbar-actions">
-                <span class="provider-pill" id="top-provider">配置读取中</span>
-                <button class="icon-button" id="btn-refresh-all" title="刷新当前页面" aria-label="刷新当前页面">↻</button>
+                <button class="provider-pill" id="top-provider" data-nav="settings" title="打开模型设置">配置读取中</button>
+                <button class="icon-button" id="btn-refresh-all" title="刷新当前页面" aria-label="刷新当前页面">
+                    <svg class="icon" aria-hidden="true" width="18" height="18"><use href="#icon-refresh"/></svg>
+                </button>
             </div>
         </header>
 
@@ -63,17 +73,28 @@
 
         <section id="page-translate" class="page">
             <div class="workspace-grid">
-                <div class="workspace-main">
+                <div class="workspace-main panel">
                     <section class="panel step-panel" id="file-panel">
-                        <div class="panel-heading">
-                            <div><div><h2>选择文件</h2></div></div>
-                            <span class="step-state" id="file-step-state">等待文件</span>
-                        </div>
-                        <div id="upload-zone" class="upload-zone" tabindex="0" role="button">
-                            <div class="upload-icon">JSON</div>
+                        <div id="upload-zone" class="upload-zone" tabindex="0" role="button" aria-describedby="upload-hint">
+                            <svg class="upload-art" aria-hidden="true" viewBox="0 0 132 84" fill="none">
+                                <g stroke-linejoin="round" stroke-width="2">
+                                    <path d="M16 10h58v38H41L29 58V48H16z" fill="#FFF" stroke="#6491DB"/>
+                                    <path d="M58 28h57v38h-10v10L91 66H58z" fill="#2355B5" stroke="#2355B5"/>
+                                    <path d="M106 4v14m-7-7h14M9 61v8m-4-4h8" stroke="#D75F43" stroke-linecap="round"/>
+                                </g>
+                                <g font-family="Yu Gothic UI, Microsoft YaHei, sans-serif" font-size="24" font-weight="bold" text-anchor="middle">
+                                    <text x="43" y="37" fill="#2355B5" lang="ja">あ</text>
+                                    <text x="86" y="55" fill="white">译</text>
+                                </g>
+                            </svg>
                             <strong>拖入 ManualTransFile.json</strong>
-                            <span>或点击选择文件</span>
+                            <span id="upload-hint">选择 MTool 导出的日文游戏文本</span>
+                            <span class="choose-file">选择文件</span>
                             <input id="file-input" type="file" accept=".json" hidden>
+                        </div>
+                        <div id="import-note" class="import-note">
+                            <span>默认另存译文，保留原文件</span>
+                            <button type="button" class="text-button" data-nav="history">继续历史项目</button>
                         </div>
                         <div id="file-card" class="file-card" hidden>
                             <div class="file-type">JSON</div>
@@ -81,8 +102,14 @@
                                 <strong id="file-name">—</strong>
                                 <span><b id="file-entry-count">0</b> 条 · <span id="file-size">0 KB</span></span>
                             </div>
+                            <span class="step-state" id="file-step-state">已导入</span>
                             <button id="btn-preview-toggle" class="btn btn-ghost btn-sm">预览</button>
-                            <button id="btn-remove-file" class="btn btn-ghost btn-sm">移除</button>
+                            <button id="btn-remove-file" class="btn btn-ghost btn-sm" title="保留历史项目并重新选文件">更换文件</button>
+                            <button id="btn-clear-file" class="icon-only btn btn-ghost btn-sm" aria-label="移除当前文件，保留项目历史" title="移除当前文件，保留项目历史"><svg class="icon" aria-hidden="true" width="18" height="18"><use href="#icon-close"/></svg></button>
+                        </div>
+                        <div id="existing-translations" class="existing-translations" hidden>
+                            <span id="existing-hint" role="status"></span>
+                            <button id="btn-check-existing" class="btn btn-secondary btn-sm">检查已有译文</button>
                         </div>
                         <div id="preview-wrap" class="preview-wrap" hidden>
                             <table class="data-table">
@@ -93,24 +120,19 @@
                     </section>
 
                     <section class="panel step-panel" id="profile-panel">
-                        <div class="panel-heading">
-                            <div><div><h2>翻译设置</h2></div></div>
-                            <span class="step-state" id="profile-step-state">默认设置</span>
-                        </div>
                         <div class="model-config">
-                            <div class="field" id="primary-model-field">
-                                <label for="model-select">翻译模型</label>
-                                <select id="model-select"></select>
-                                <small id="model-help" hidden></small>
-                            </div>
-                            <button id="btn-refresh-models" class="btn btn-secondary btn-sm">刷新模型</button>
+                            <label for="model-select">翻译模型</label>
+                            <select id="model-select" aria-describedby="model-help"><option value="">正在读取配置…</option></select>
+                            <button id="btn-refresh-models" class="icon-only btn btn-ghost btn-sm" aria-label="刷新模型" title="刷新模型"><svg class="icon" aria-hidden="true" width="18" height="18"><use href="#icon-refresh"/></svg></button>
+                            <button type="button" class="icon-only btn btn-secondary btn-sm" data-nav="settings" id="btn-open-settings" aria-label="模型设置" title="模型设置"><svg class="icon" aria-hidden="true" width="18" height="18"><use href="#icon-settings"/></svg><span id="model-setup-label" hidden>模型设置</span></button>
                         </div>
+                        <p id="model-help" class="hint" hidden></p>
                         <details id="translation-options" class="simple-details">
-                            <summary>更换翻译方式与高级设置</summary>
+                            <summary>翻译方案与高级设置 <span class="step-state" id="profile-step-state">默认方案</span></summary>
                         <div id="profile-options" class="profile-options">
                             <label class="profile-card selected" data-profile-card="quality_first">
                                 <input type="radio" name="execution-profile" value="quality_first" checked>
-                                <span class="profile-top"><b>使用默认设置</b><em>推荐</em></span>
+                                <span class="profile-top"><b>默认方案</b><em>推荐</em></span>
                                 <span>使用当前提供商的默认模型，或已应用的模型测试策略。</span>
                             </label>
                             <label class="profile-card" data-profile-card="single_model">
@@ -121,13 +143,13 @@
                             <label class="profile-card" data-profile-card="local">
                                 <input type="radio" name="execution-profile" value="local">
                                 <span class="profile-top"><b>本地 · Ollama</b><i>本机</i></span>
-                                <span>文本不离开本机，质量和速度取决于本地模型与硬件。</span>
+                                <span>使用已连接的 Ollama，选择云模型时会联网。</span>
                                 <small id="local-profile-note">正在检测 Ollama</small>
                             </label>
                             <label class="profile-card" data-profile-card="custom">
                                 <input type="radio" name="execution-profile" value="custom">
                                 <span class="profile-top"><b>高级 · 自定义路由</b><i>高级</i></span>
-                                <span>显式选择 API 路由和经过边界校验的批处理参数。</span>
+                                <span>按文本类型指定模型，调整并发和批量大小。</span>
                             </label>
                         </div>
 
@@ -149,9 +171,8 @@
                     </section>
 
                     <details class="panel step-panel simple-details" id="preflight-panel">
-                        <summary>文件检查与准备详情</summary>
+                        <summary>文件检查 <span id="preflight-state" class="step-state">开始时自动检查</span></summary>
                         <div class="panel-heading">
-                            <div><div><h2>文件检查</h2></div></div>
                             <button id="btn-preflight" class="btn btn-secondary" disabled>单独检查文件</button>
                         </div>
                         <div id="preflight-empty" class="empty-state compact">尚未检查</div>
@@ -159,7 +180,7 @@
                             <div class="metric-row">
                                 <div class="metric"><span>文件条目</span><strong id="pf-total">0</strong></div>
                                 <div class="metric"><span>需要模型</span><strong id="pf-model">0</strong></div>
-                                <div class="metric"><span>规则处理 / 保留</span><strong id="pf-preserved">0</strong></div>
+                                <div class="metric"><span>本机处理 / 复用</span><strong id="pf-preserved">0</strong></div>
                                 <div class="metric"><span>已有断点</span><strong id="pf-checkpoint">0</strong></div>
                             </div>
                             <div id="preflight-routes" class="preflight-routes"></div>
@@ -168,6 +189,7 @@
                     </details>
 
                     <section class="panel step-panel task-panel" id="task-panel">
+                        <div id="task-progress" hidden>
                         <div class="panel-heading">
                             <div><div><h2>翻译进度</h2><p id="task-subtitle">选好文件后，点击开始即可</p></div></div>
                             <span id="task-status-badge" class="status-badge neutral">未开始</span>
@@ -189,14 +211,17 @@
                             <div class="metric"><span>Token</span><strong id="metric-tokens">—</strong></div>
                         </div>
                         <p id="control-note" class="control-note" hidden></p>
+                        </div>
                         <div class="task-actions">
+                            <p class="hint" id="task-hint" role="status">选择文件后即可开始</p>
                             <div class="button-row">
                                 <button id="btn-start" class="btn btn-primary" disabled>开始翻译</button>
-                                <button id="btn-pause" class="btn btn-secondary" disabled>暂停</button>
-                                <button id="btn-resume" class="btn btn-secondary" disabled>继续任务</button>
+                                <button id="btn-pause" class="icon-only btn btn-secondary" disabled aria-label="暂停" title="暂停"><svg class="icon" aria-hidden="true" width="18" height="18"><use href="#icon-pause"/></svg></button>
+                                <button id="btn-resume" class="icon-only btn btn-secondary" disabled aria-label="继续任务" title="继续任务"><svg class="icon" aria-hidden="true" width="18" height="18"><use href="#icon-play"/></svg></button>
+                                <button id="btn-open-review" class="btn btn-secondary" data-nav="review" hidden>查看译文</button>
                                 <button id="btn-stop" class="btn btn-danger-ghost" disabled>停止并保存进度</button>
+                                <button id="btn-export" class="btn btn-success" disabled hidden>导出完整结果</button>
                             </div>
-                            <button id="btn-export" class="btn btn-success" disabled>导出完整结果</button>
                         </div>
                         <details id="export-more" class="simple-details" hidden>
                             <summary>更多导出方式</summary>
@@ -205,37 +230,23 @@
                         <div id="result-summary" class="result-summary" hidden>
                             <div class="result-copy"><span class="result-icon">✓</span><div><strong id="result-title">处理完成</strong><p id="result-description"></p></div></div>
                             <div id="result-metrics" class="result-metrics"></div>
-                            <button class="btn btn-secondary btn-sm" data-nav="review">查看原文与译文</button>
+                            <button id="btn-show-failures" class="btn btn-secondary" hidden>查看失败项</button>
                         </div>
                     </section>
                 </div>
 
-                <aside class="workspace-aside" hidden>
-                    <section class="panel sticky-panel">
-                        <div class="aside-heading"><h3>任务摘要</h3><span id="privacy-badge" class="privacy-badge online">联网</span></div>
-                        <dl class="summary-list">
-                            <div><dt>源文件</dt><dd id="summary-file">尚未选择</dd></div>
-                            <div><dt>执行方案</dt><dd id="summary-profile">质量优先</dd></div>
-                            <div><dt>主模型</dt><dd id="summary-model">Qwen 3.7 Plus</dd></div>
-                            <div><dt>并发 / 批大小</dt><dd id="summary-batch">10 / 40</dd></div>
-                            <div><dt>已有进度</dt><dd id="summary-checkpoint">开始时自动检查</dd></div>
-                        </dl>
-                        <div class="aside-callout">
-                            <strong>数据流向</strong>
-                            <p id="privacy-copy">文本会通过已配置的 OpenCode Go API 发送给路由模型。</p>
-                        </div>
-                    </section>
-                </aside>
             </div>
         </section>
 
         <section id="page-review" class="page">
             <div id="review-empty" class="panel empty-state">
-                <span class="empty-icon">Q</span>
+                <span class="brand-mark" aria-hidden="true">译</span>
                 <h2>还没有可查看的译文</h2>
                 <p>导入文件并开始翻译，或打开历史任务后，在这里查看完整原文与译文。</p>
-                <button class="btn btn-primary" data-nav="translate">返回翻译任务</button>
+                <div class="button-row"><button class="btn btn-primary" data-nav="translate">导入文件</button>
+                <button class="btn btn-secondary" data-nav="history">打开历史项目</button></div>
             </div>
+            <div id="review-loading" class="empty-state compact" role="status" hidden>正在索引原文与译文…</div>
             <div id="review-workspace" hidden>
                 <div id="review-busy-overlay" class="review-busy-overlay" hidden role="status" aria-live="polite">
                     <div class="review-busy-card">
@@ -243,16 +254,83 @@
                         <strong id="review-busy-label">正在处理复核操作…</strong>
                     </div>
                 </div>
-                <div class="stat-grid">
-                    <div class="stat-card danger"><span>需要处理</span><strong id="review-stat-required">0</strong><small>译文不可用或存在明确问题</small></div>
-                    <div class="stat-card attention"><span>建议复核</span><strong id="review-stat-advisory">0</strong><small>译文可用但存在不确定性</small></div>
-                    <div class="stat-card"><span>系统保留</span><strong id="review-stat-preserved">0</strong><small>数字、符号或无需翻译内容</small></div>
-                    <div class="stat-card success"><span>机器检查通过</span><strong id="review-stat-done">0</strong><small>不代表已经人工确认</small></div>
+                <div id="review-recovery" class="draft-recovery" role="status" hidden>
+                    <span id="review-recovery-message"></span>
+                    <button type="button" id="btn-find-draft" class="btn btn-ghost btn-sm">定位草稿</button>
+                </div>
+                <div class="review-toolbar panel">
+                    <div class="review-toolbar-line">
+                        <div class="filter-tabs" id="review-filters" role="group" aria-label="按翻译状态筛选">
+                            <button data-filter="all" class="active">全部 <b id="review-count-all">0</b></button>
+                            <button data-filter="required">翻译失败 <b id="review-count-required">0</b></button>
+                            <button data-filter="advisory">建议复核 <b id="review-count-advisory">0</b></button>
+                            <button data-filter="translated">已翻译 <b id="review-count-translated">0</b></button>
+                            <details id="review-more" class="review-more-filters">
+                                <summary id="review-more-label">更多筛选</summary>
+                                <div>
+                                    <section><h3>状态</h3>
+                                        <button data-filter="draft">人工草稿</button>
+                                        <button data-filter="manual">人工已确认</button>
+                                        <button data-filter="preserved">保留原文</button>
+                                        <button data-filter="pending">未处理</button>
+                                        <button data-filter="issues">全部待复核</button>
+                                        <button data-filter="violated">诊断提示</button>
+                                    </section>
+                                    <section><h3>问题原因</h3>
+                                        <button data-filter="japanese">日文残留</button>
+                                        <button data-filter="format">格式与变量</button>
+                                        <button data-filter="refusal">模型拒译</button>
+                                        <button data-filter="transport">请求失败</button>
+                                        <button data-filter="term">术语</button>
+                                        <button data-filter="english">英文残留</button>
+                                        <button data-filter="symbol">符号</button>
+                                        <button data-filter="length">长度</button>
+                                    </section>
+                                    <section><h3>AI 检查</h3>
+                                        <button data-filter="ai_unresolved">未解决</button>
+                                        <button data-filter="ai_fixed">已修复</button>
+                                        <button data-filter="ai_confirmed">确认原译</button>
+                                        <button data-filter="ai_pending">尚未检查</button>
+                                        <button data-filter="ai_conflict">写入冲突</button>
+                                        <button data-filter="ai_reclassified">已校正</button>
+                                    </section>
+                                </div>
+                            </details>
+                        </div>
+                        <div class="review-toolbar-actions">
+                            <button id="btn-retry-failures" class="btn btn-secondary" title="仅重译当前结果中的失败项，使用下方所选模型" hidden>重试失败项</button>
+                            <button id="btn-review-export" class="btn btn-success" disabled aria-label="导出当前结果" title="导出当前结果"><svg class="icon" aria-hidden="true" width="18" height="18"><use href="#icon-download"/></svg>导出当前结果</button>
+                        </div>
+                    </div>
+                    <div class="review-toolbar-line">
+                        <form id="review-search-form" class="review-search" role="search">
+                            <select id="review-search-scope" aria-label="搜索范围"><option value="both">原文与译文</option><option value="source">仅原文</option><option value="target">仅译文</option><option value="reason">失败原因</option></select>
+                            <input id="review-search" type="search" aria-label="全文检索" placeholder="搜索原文或译文（Ctrl + F）" autocomplete="off">
+                            <button type="submit" class="btn btn-secondary icon-only" aria-label="搜索" title="搜索（Enter）"><svg class="icon" aria-hidden="true" width="18" height="18"><use href="#icon-search"/></svg></button>
+                            <button id="btn-review-search-clear" type="button" class="icon-only btn btn-ghost btn-sm" hidden aria-label="清除搜索" title="清除搜索"><svg class="icon" aria-hidden="true" width="18" height="18"><use href="#icon-close"/></svg></button>
+                            <span id="review-search-count" class="hint" role="status"></span>
+                        </form>
+                        <form id="review-jump-form" class="jump-control">
+                            <label for="review-jump">行号</label><input id="review-jump" type="number" min="1">
+                            <button id="btn-review-jump" class="icon-only btn btn-secondary btn-sm" aria-label="跳至行号" title="跳至行号"><svg class="icon" aria-hidden="true" width="18" height="18"><use href="#icon-enter"/></svg></button>
+                        </form>
+                    </div>
+                </div>
+                <div class="review-tools">
+                    <div class="retry-config">
+                        <label for="retry-model">重试方式</label>
+                        <select id="retry-model" title="每批重译一次，仅应用通过检查的结果"></select>
+                    </div>
+                    <div class="review-run" id="review-run" hidden>
+                        <span id="review-run-note" role="status"></span>
+                        <button id="btn-ai-review-stop" class="btn btn-ghost btn-sm" hidden>停止</button>
+                        <button id="btn-ai-review-resume" class="btn btn-secondary btn-sm" hidden>继续任务</button>
+                        <button id="btn-ai-review-rollback" class="btn btn-ghost btn-sm" hidden>撤销本次更改</button>
+                    </div>
+                    <button id="btn-toggle-ai" class="btn btn-ghost btn-sm" aria-expanded="false" aria-controls="ai-review-panel">AI 检查选项</button>
                 </div>
                 <details class="panel ai-review-panel" id="ai-review-panel">
                     <summary class="ai-review-disclosure">AI 检查与修复（可选）<span id="ai-review-status" class="status-badge neutral">未开始</span></summary>
-                    <div class="ai-review-heading">
-                    </div>
                     <div class="ai-review-scope-row">
                         <div class="field"><label for="ai-review-scope">检查范围</label><select id="ai-review-scope"><option value="required" selected>需要处理的条目</option><option value="all">全部待检查条目</option><option value="filter">当前筛选与搜索结果</option></select></div>
                         <p class="hint">只在点击后调用模型，可能产生用量。</p>
@@ -266,9 +344,6 @@
                     <div class="ai-review-actions">
                         <button id="btn-ai-review-start" class="btn btn-primary">开始 AI 检查</button>
                         <button id="btn-ai-review-selected" class="btn btn-secondary" disabled>检查所选</button>
-                        <button id="btn-ai-review-stop" class="btn btn-ghost" hidden>停止复核</button>
-                        <button id="btn-ai-review-resume" class="btn btn-secondary" hidden>继续未完成的复核</button>
-                        <button id="btn-ai-review-rollback" class="btn btn-ghost" hidden>撤销本次 AI 复核</button>
                     </div>
                     <div id="ai-review-progress" class="ai-review-progress" hidden>
                         <div class="progress-bar"><div id="ai-review-progress-fill" class="progress-fill"></div></div>
@@ -276,41 +351,6 @@
                         <div id="ai-review-summary" class="ai-review-summary"></div>
                     </div>
                 </details>
-                <div class="review-toolbar panel">
-                    <form id="review-search-form" class="review-search" role="search">
-                        <label class="sr-only" for="review-search">搜索原文或译文</label>
-                        <input id="review-search" type="search" placeholder="搜索全文原文或译文" autocomplete="off">
-                        <select id="review-search-scope" aria-label="搜索范围"><option value="both">原文与译文</option><option value="source">仅原文</option><option value="target">仅译文</option></select>
-                        <button type="submit" class="btn btn-secondary btn-sm">搜索</button>
-                        <button id="btn-review-search-clear" type="button" class="btn btn-ghost btn-sm">清除</button>
-                        <span id="review-search-count" class="hint" role="status"></span>
-                    </form>
-                    <div class="filter-tabs" id="review-filters">
-                        <button data-filter="all" class="active">全部</button>
-                        <button data-filter="required">需要处理 <b id="review-count-required">0</b></button>
-                        <button data-filter="advisory">建议复核 <b id="review-count-advisory">0</b></button>
-                        <button data-filter="translated">已翻译 <b id="review-count-translated">0</b></button>
-                        <details class="review-more-filters"><summary>更多筛选</summary><div>
-                        <button data-filter="preserved">系统保留 <b id="review-count-preserved">0</b></button>
-                        <button data-filter="issues">全部待复核 <b id="review-count-actionable">0</b></button>
-                        <button data-filter="violated">诊断提示</button>
-                        <button data-filter="refusal">拒答</button>
-                        <button data-filter="term">术语</button>
-                        <button data-filter="english">英文残留</button>
-                        <button data-filter="symbol">符号</button>
-                        <button data-filter="length">长度</button>
-                        <button data-filter="pending">未处理</button>
-                        <button data-filter="ai_fixed">AI 已修复</button>
-                        <button data-filter="ai_confirmed">AI 确认原译文</button>
-                        <button data-filter="ai_unresolved">AI 未解决</button>
-                        <button data-filter="ai_pending">尚未 AI 复核</button>
-                        </div></details>
-                    </div>
-                    <div class="review-toolbar-actions">
-                        <button id="btn-review-export" class="btn btn-success btn-sm" disabled>导出当前结果</button>
-                        <div class="jump-control"><label for="review-jump">跳至行</label><input id="review-jump" type="number" min="1"><button id="btn-review-jump" class="btn btn-secondary btn-sm">跳转</button></div>
-                    </div>
-                </div>
                 <div class="review-layout">
                     <section class="panel review-queue-panel">
                         <div class="queue-header">
@@ -318,49 +358,64 @@
                             <div class="queue-selection-actions">
                                 <label class="select-page-control"><input id="review-select-page" type="checkbox">全选本页</label>
                                 <span id="review-selected-count">已选 0 项</span>
-                                <button id="btn-review-clear-selection" class="btn btn-ghost btn-sm" disabled>清空</button>
+                                <button id="btn-review-clear-selection" class="icon-only btn btn-ghost btn-sm" disabled aria-label="取消全部勾选" title="取消全部勾选"><svg class="icon" aria-hidden="true" width="18" height="18"><use href="#icon-close"/></svg></button>
+                                <button id="btn-retry-selected" class="btn btn-secondary btn-sm" disabled>重试所选</button>
                                 <button id="btn-accept-selected" class="btn btn-secondary btn-sm" disabled>确认所选</button>
                             </div>
                         </div>
                         <div id="review-queue" class="review-queue"></div>
                         <div class="pagination">
-                            <button id="btn-review-prev" class="btn btn-ghost btn-sm">上一页</button>
+                            <button id="btn-review-prev" class="icon-only btn btn-ghost btn-sm" aria-label="上一页" title="上一页"><svg class="icon" aria-hidden="true" width="18" height="18"><use href="#icon-prev"/></svg></button>
                             <span id="review-page-label">1 / 1</span>
-                            <button id="btn-review-next" class="btn btn-ghost btn-sm">下一页</button>
+                            <button id="btn-review-next" class="icon-only btn btn-ghost btn-sm" aria-label="下一页" title="下一页"><svg class="icon" aria-hidden="true" width="18" height="18"><use href="#icon-next"/></svg></button>
                         </div>
                     </section>
                     <section class="panel review-editor-panel">
                         <div id="review-editor-empty" class="empty-state compact">从左侧选择一个条目</div>
                         <div id="review-editor" hidden>
-                            <div class="editor-title"><div><span id="editor-row">第 0 行</span><h2 id="editor-status">待复核</h2></div><span id="editor-risk" class="status-badge warning">需要复核</span></div>
-                            <div class="review-entry-nav"><button id="btn-review-entry-prev" class="btn btn-ghost btn-sm">上一条</button><span id="review-entry-position" class="hint"></span><button id="btn-review-entry-next" class="btn btn-ghost btn-sm">下一条</button></div>
+                            <div class="editor-title">
+                                <div><h2 id="editor-row">第 1 行</h2><span id="editor-status" class="status-badge neutral"></span></div>
+                                <div class="review-entry-nav">
+                                    <button id="btn-review-entry-prev" class="icon-only btn btn-ghost btn-sm" aria-label="上一条" title="上一条（Alt + ←）"><svg class="icon" aria-hidden="true" width="18" height="18"><use href="#icon-prev"/></svg></button>
+                                    <span id="review-entry-position" class="hint"></span>
+                                    <button id="btn-review-entry-next" class="icon-only btn btn-ghost btn-sm" aria-label="下一条" title="下一条（Alt + →）"><svg class="icon" aria-hidden="true" width="18" height="18"><use href="#icon-next"/></svg></button>
+                                </div>
+                            </div>
+                            <div id="editor-issues" class="issue-list" hidden></div>
                             <div class="review-text-pair">
-                                <div class="text-block source"><label>日文原文</label><p id="editor-source"></p></div>
-                                <div class="text-block target"><label for="editor-target">简体中文译文</label><textarea id="editor-target" rows="12" spellcheck="false" aria-describedby="editor-save-note"></textarea><div id="editor-target-matches" class="target-search-matches" aria-label="译文搜索匹配" hidden></div></div>
+                                <div class="text-block source"><label>日文原文</label><p id="editor-source" lang="ja"></p></div>
+                                <div class="text-block target"><label for="editor-target">简体中文译文</label><textarea id="editor-target" rows="6" spellcheck="false" aria-describedby="editor-save-note"></textarea><div id="editor-target-matches" class="target-search-matches" aria-label="译文搜索匹配" hidden></div></div>
                             </div>
                             <div class="editor-actions">
                                 <button id="btn-review-accept" class="btn btn-primary" title="Ctrl / ⌘ + Enter">人工确认并下一条</button>
-                                <button id="btn-review-draft" class="btn btn-secondary">保存草稿</button>
+                                <button id="btn-retry-row" class="btn btn-secondary" aria-label="重试此条" title="重试此条"><svg class="icon" aria-hidden="true" width="18" height="18"><use href="#icon-refresh"/></svg>重试此条</button>
+                                <button id="btn-review-draft" class="icon-only btn btn-secondary" aria-label="保存草稿" title="保存草稿"><svg class="icon" aria-hidden="true" width="18" height="18"><use href="#icon-save"/></svg></button>
                                 <button id="btn-ai-review-row" class="btn btn-secondary">AI 检查此条</button>
                                 <button id="btn-review-preserve" class="btn btn-ghost">保留原文</button>
                             </div>
                             <p id="editor-save-note" class="hint" role="status" aria-live="polite"></p>
+                            <div id="draft-conflict" class="draft-recovery" hidden>
+                                <strong>磁盘译文已变化，以下是上次的本机草稿</strong>
+                                <pre id="draft-conflict-text"></pre>
+                                <div class="button-row">
+                                    <button type="button" id="btn-use-draft" class="btn btn-secondary btn-sm">恢复为草稿</button>
+                                    <button type="button" id="btn-dismiss-draft" class="btn btn-ghost btn-sm">保留当前译文</button>
+                                </div>
+                            </div>
+                        </div>
+                        <div id="review-meta" class="review-meta-panel" hidden>
+                            <div class="meta-section" id="editor-term-block"><h3>命中术语</h3><div id="editor-terms" class="term-list"></div></div>
+                            <details class="meta-section"><summary>相邻文本</summary><div id="editor-neighbors" class="neighbor-list"></div></details>
+                            <details class="meta-section"><summary>生成信息</summary><dl id="editor-generation" class="mini-dl"></dl></details>
                         </div>
                     </section>
-                    <aside class="panel review-meta-panel">
-                        <h2>检查详情</h2>
-                        <details class="meta-section" open><summary>相邻文本</summary><div id="editor-neighbors" class="neighbor-list"><p class="hint">选择条目后显示</p></div></details>
-                        <div class="meta-section"><h3>检查问题</h3><div id="editor-issues" class="issue-list"><p class="hint">没有数据</p></div></div>
-                        <div class="meta-section"><h3>命中术语</h3><div id="editor-terms" class="term-list"><p class="hint">没有数据</p></div></div>
-                        <details class="meta-section"><summary>生成信息</summary><dl id="editor-generation" class="mini-dl"></dl></details>
-                    </aside>
                 </div>
             </div>
         </section>
 
         <section id="page-glossary" class="page">
             <div id="glossary-empty-file" class="panel empty-state">
-                <span class="empty-icon">G</span><h2>打开项目后查看术语</h2>
+                <span class="brand-mark" aria-hidden="true">词</span><h2>打开项目后查看术语</h2>
                 <p>这里整理当前文件中的名称和专有词。确认译法后，软件会统一使用并检查相关译文。</p>
             </div>
             <div id="glossary-workspace" hidden>
@@ -382,14 +437,14 @@
                     <div id="glossary-empty" class="empty-state compact" hidden>当前筛选下没有术语</div>
                 </div>
                 <section id="glossary-detail" class="panel glossary-detail" hidden aria-labelledby="glossary-detail-title">
-                    <div class="panel-heading simple"><div><h2 id="glossary-detail-title">术语详情</h2><p id="glossary-detail-summary">查看出现位置和相关译文</p></div><button id="btn-glossary-close" type="button" class="btn btn-ghost btn-sm">关闭详情</button></div>
+                    <div class="panel-heading simple"><div><h2 id="glossary-detail-title">术语详情</h2><p id="glossary-detail-summary">查看出现位置和相关译文</p></div><button id="btn-glossary-close" type="button" class="icon-only btn btn-ghost btn-sm" aria-label="关闭详情" title="关闭详情"><svg class="icon" aria-hidden="true" width="18" height="18"><use href="#icon-close"/></svg></button></div>
                     <form id="glossary-term-form">
                         <div class="field"><label for="glossary-detail-target">统一译法</label><input id="glossary-detail-target" type="text" autocomplete="off"><small id="glossary-detail-note">先预览影响，再确认应用。</small></div>
                         <div class="editor-actions"><button id="btn-glossary-preview" type="button" class="btn btn-secondary">预览影响</button><button id="btn-glossary-apply" type="submit" class="btn btn-primary" disabled>确认并应用</button><button id="btn-glossary-related" type="button" class="btn btn-ghost">查看相关译文</button></div>
                     </form>
                     <p class="hint">确认后更新术语并检查相关译文。</p>
                     <div id="glossary-occurrences" class="glossary-occurrences" aria-live="polite"></div>
-                    <div class="pagination"><button id="btn-glossary-prev" type="button" class="btn btn-ghost btn-sm">上一页</button><span id="glossary-occurrence-page">0 / 0</span><button id="btn-glossary-next" type="button" class="btn btn-ghost btn-sm">下一页</button></div>
+                    <div class="pagination"><button id="btn-glossary-prev" type="button" class="icon-only btn btn-ghost btn-sm" aria-label="上一页" title="上一页"><svg class="icon" aria-hidden="true" width="18" height="18"><use href="#icon-prev"/></svg></button><span id="glossary-occurrence-page">0 / 0</span><button id="btn-glossary-next" type="button" class="icon-only btn btn-ghost btn-sm" aria-label="下一页" title="下一页"><svg class="icon" aria-hidden="true" width="18" height="18"><use href="#icon-next"/></svg></button></div>
                 </section>
             </div>
         </section>
@@ -397,22 +452,83 @@
         <section id="page-history" class="page">
             <div class="history-grid">
                 <section class="panel settings-wide">
-                    <div class="panel-heading simple"><div><h2>我的项目</h2></div><div class="history-heading-actions"><span id="history-count" class="count-pill">0</span><button id="btn-refresh-history" class="btn btn-secondary btn-sm">刷新</button></div></div>
+                    <div class="panel-heading simple"><div><h2 id="history-title">我的项目</h2></div><div class="history-heading-actions"><span id="history-count" class="count-pill">0</span><button id="btn-refresh-history" class="icon-only btn btn-secondary btn-sm" aria-label="刷新历史" title="刷新历史"><svg class="icon" aria-hidden="true" width="18" height="18"><use href="#icon-refresh"/></svg></button></div></div>
                     <div class="model-picker-toolbar">
-                        <input id="history-search" type="search" aria-label="搜索项目或文件名" placeholder="搜索项目或文件名">
-                        <select id="history-status-filter" aria-label="筛选项目状态"><option value="all">全部项目</option><option value="unfinished">未完成</option><option value="review">待检查</option><option value="completed">已完成</option></select>
+                        <input id="history-search" type="search" aria-label="搜索项目、文件或模型" placeholder="搜索项目、文件或模型">
+                        <select id="history-status-filter" aria-label="筛选项目状态"><option value="all">全部项目</option><option value="unfinished">未完成</option><option value="interrupted">需要恢复</option><option value="review">待检查</option><option value="completed">已完成</option></select>
+                        <button type="button" id="btn-history-trash" class="btn btn-secondary btn-sm" aria-pressed="false">最近删除</button>
+                    </div>
+                    <div id="history-feedback" role="status" hidden>
+                        <span id="history-message"></span>
+                        <button type="button" id="btn-history-undo" class="btn btn-ghost btn-sm" hidden>撤销移除</button>
                     </div>
                     <div id="history-busy-status" class="history-busy-status" role="status" aria-live="polite" hidden><span class="review-busy-spinner"></span><span>正在处理历史记录…</span></div>
                     <div id="history-list" class="history-list"><div class="empty-state compact">正在加载历史</div></div>
+                    <dialog id="history-purge" aria-labelledby="purge-heading" aria-describedby="purge-impact">
+                        <form method="dialog">
+                            <h2 id="purge-heading">彻底删除这个项目？</h2>
+                            <strong id="purge-project"></strong>
+                            <p id="purge-impact">将永久删除本项目的工作副本、译文、术语和进度。游戏原文件和另存的译文会保留。</p>
+                            <div class="button-row">
+                                <button class="btn btn-secondary" value="cancel" autofocus>取消</button>
+                                <button class="btn btn-primary" id="confirm-history-purge" value="delete">彻底删除</button>
+                            </div>
+                        </form>
+                    </dialog>
                 </section>
             </div>
         </section>
 
         <section id="page-settings" class="page">
             <div class="settings-grid">
+                <section class="panel settings-wide quick-panel" aria-labelledby="connections-title">
+                    <div class="quick-heading">
+                        <h2 id="connections-title">快速接入</h2>
+                        <span class="hint" id="connection-hint">连接成功后切换，保留其他配置</span>
+                    </div>
+                    <div class="quick-actions">
+                        <button class="btn btn-secondary" type="button" data-connect="magpie" title="使用本机 Magpie 的订阅、API 和模型组">Magpie</button>
+                        <button class="btn btn-secondary" type="button" data-connect="ollama" title="连接本机 Ollama，默认端口 11434">Ollama</button>
+                        <button class="btn btn-secondary" type="button" data-connect="lmstudio" title="连接 LM Studio 本地服务，默认端口 1234">LM Studio</button>
+                        <button class="btn btn-secondary" type="button" id="btn-login-openrouter" title="在浏览器中授权，授权成功后在本机保存连接">OpenRouter 登录</button>
+                        <button class="btn btn-primary" type="button" id="btn-setup-manual" aria-expanded="false" aria-controls="connection-setup">＋ API / 手动添加</button>
+                    </div>
+                    <div id="connection-feedback" class="connection-feedback" role="status" aria-live="polite" hidden>
+                        <span id="connection-message"></span>
+                        <a id="login-link" target="_blank" rel="noopener noreferrer" hidden>打开授权页</a>
+                        <button id="btn-cancel-login" type="button" class="btn btn-secondary btn-sm" hidden>取消登录</button>
+                        <button id="btn-configure-failed" type="button" class="btn btn-ghost btn-sm" hidden>修改连接</button>
+                        <button id="btn-use-connection" type="button" data-nav="translate" class="btn btn-ghost btn-sm" hidden>返回翻译</button>
+                    </div>
+                    <form id="connection-setup" autocomplete="off" hidden>
+                        <fieldset id="setup-inputs" class="settings-form-grid">
+                            <div class="field">
+                                <label for="setup-preset">服务商或协议</label>
+                                <select id="setup-preset"></select>
+                            </div>
+                            <div class="field">
+                                <label for="setup-url">服务地址</label>
+                                <input type="url" id="setup-url" required maxlength="2048" placeholder="https://example.com/v1">
+                            </div>
+                            <div class="field" id="setup-key-field">
+                                <label for="setup-key" id="setup-key-label">API 密钥</label>
+                                <input type="password" id="setup-key" autocomplete="new-password">
+                            </div>
+                            <div class="field">
+                                <label for="setup-model">模型 ID <span class="hint">可选</span></label>
+                                <input type="text" id="setup-model" spellcheck="false" maxlength="512" placeholder="留空自动获取，填写后直接使用">
+                            </div>
+                        </fieldset>
+                        <div class="setup-actions">
+                            <small id="setup-help" class="hint"></small>
+                            <button id="btn-cancel-setup" type="button" class="btn btn-ghost">取消</button>
+                            <button id="btn-submit-setup" class="btn btn-primary" type="submit">保存并获取模型</button>
+                        </div>
+                    </form>
+                </section>
                 <section class="panel settings-wide">
                     <div class="panel-heading simple">
-                        <div><h2>模型设置</h2></div>
+                        <div><h2>当前连接</h2></div>
                         <span id="settings-dirty-badge" class="status-badge neutral">尚未修改</span>
                     </div>
                     <form id="settings-form" class="settings-form">
@@ -421,18 +537,22 @@
                                 <div class="field">
                                     <label for="settings-provider">运行方式</label>
                                     <select id="settings-provider">
-                                        <option value="api">联网 API</option>
-                                        <option value="ollama">本地 Ollama</option>
+                                        <option value="api">API 服务</option>
+                                        <option value="ollama">Ollama</option>
                                     </select>
                                 </div>
-                                <div class="field settings-span-2" id="settings-api-profiles-field">
-                                    <label for="settings-api-profile">已保存的 API 提供商</label>
+                                <div class="field" id="settings-api-profiles-field">
+                                    <label for="settings-api-profile">API 提供商</label>
                                     <div class="provider-picker-row">
                                         <select id="settings-api-profile" aria-describedby="settings-active-provider"></select>
-                                        <button id="btn-provider-new" type="button" class="btn btn-secondary btn-sm">新增提供商</button>
+                                        <button id="btn-provider-new" type="button" class="btn btn-secondary btn-sm icon-only" title="新增提供商" aria-label="新增提供商">＋</button>
                                     </div>
                                     <small id="settings-active-provider">正在读取当前提供商</small>
                                 </div>
+                            </div>
+                            <details id="settings-connection-detail" class="settings-advanced">
+                                <summary>连接地址与密钥</summary>
+                                <div class="settings-form-grid advanced-settings-grid">
                                 <div class="field" id="settings-profile-name-field">
                                     <label for="settings-profile-name">配置名称</label>
                                     <input id="settings-profile-name" type="text" autocomplete="off" placeholder="例如：OpenDesign Go">
@@ -441,18 +561,29 @@
                                     <label for="settings-api-preset">提供商预设</label>
                                     <select id="settings-api-preset"></select>
                                 </div>
+                                <div class="field" id="settings-endpoint-field">
+                                    <label for="settings-base-url">API 服务地址</label>
+                                    <input id="settings-base-url" type="url" autocomplete="off" placeholder="https://example.com/v1">
+                                </div>
+                                <div class="field" id="settings-ollama-field" hidden>
+                                    <label for="settings-ollama-host">Ollama 地址</label>
+                                    <input id="settings-ollama-host" type="url" autocomplete="off" placeholder="http://localhost:11434">
+                                </div>
                                 <div class="field" id="settings-key-field">
                                     <label for="settings-api-key">API 密钥</label>
                                     <input id="settings-api-key" type="password" autocomplete="new-password" placeholder="留空表示保留现有密钥">
                                     <small id="settings-key-state">尚未读取状态</small>
                                 </div>
-                                <div class="field settings-span-2">
-                                    <button id="btn-settings-connect" type="button" class="btn btn-primary">连接并获取模型</button>
-                                    <small id="settings-connect-note"></small>
                                 </div>
+                            </details>
+                            <div class="settings-form-grid current-catalog">
                                 <div class="field settings-span-2">
-                                    <label for="settings-default-model">选择默认模型</label>
-                                    <select id="settings-default-model"></select>
+                                    <label for="settings-default-model">默认模型</label>
+                                    <div class="provider-picker-row">
+                                        <select id="settings-default-model"></select>
+                                        <button id="btn-settings-connect" type="button" class="btn btn-primary">连接并获取模型</button>
+                                    </div>
+                                    <small id="settings-connect-note" role="status"></small>
                                 </div>
                             </div>
 
@@ -491,8 +622,8 @@
                                     </div>
                                     <div class="model-picker-actions">
                                         <select id="benchmark-mode" aria-label="Benchmark 深度">
-                                            <option value="quick">快速 · 每模型 6 次</option>
-                                            <option value="standard" selected>标准 · 每模型 10 次</option>
+                                            <option value="quick" selected>快速 · 每模型 6 次</option>
+                                            <option value="standard">标准 · 每模型 10 次</option>
                                             <option value="deep">深度 · 每模型 30 次</option>
                                         </select>
                                         <button id="btn-benchmark-start" type="button" class="btn btn-primary btn-sm">测试已启用模型</button>
@@ -503,7 +634,7 @@
                                     <div><span id="benchmark-progress-label">准备中</span><strong id="benchmark-progress-value">0%</strong></div>
                                     <div class="progress-track"><span id="benchmark-progress-bar"></span></div>
                                 </div>
-                                <div id="benchmark-empty" class="model-empty">尚未运行 benchmark。它只会在你点击后发送请求，并可能产生模型用量。</div>
+                                <div id="benchmark-empty" class="model-empty">测试会产生模型用量。可先在模型管理中勾选少量候选模型，再选择快速测试。</div>
                                 <div id="benchmark-results" hidden></div>
                             </details>
 
@@ -511,14 +642,6 @@
                                 <summary>高级连接设置</summary>
                                 <div class="settings-form-grid advanced-settings-grid">
                                     <input id="settings-api-style" type="hidden" value="openai">
-                                    <div class="field">
-                                        <label for="settings-base-url">API Base URL</label>
-                                        <input id="settings-base-url" type="url" autocomplete="off" placeholder="https://example.com/v1">
-                                    </div>
-                                    <div class="field settings-span-2">
-                                        <label for="settings-ollama-host">Ollama 地址</label>
-                                        <input id="settings-ollama-host" type="url" autocomplete="off" placeholder="http://localhost:11434">
-                                    </div>
                                     <label class="check-row">
                                         <input id="settings-disable-thinking" type="checkbox" checked>
                                         <span><b>关闭翻译思考输出</b></span>
@@ -559,6 +682,7 @@
 <script defer src="/static/js/model-benchmark.js"></script>
 <script defer src="/static/js/settings.js"></script>
 <script defer src="/static/js/settings-autosave.js"></script>
+<script defer src="/static/js/connections.js"></script>
 <script defer src="/static/js/main.js"></script>
 </body>
 </html>

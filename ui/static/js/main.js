@@ -1,7 +1,10 @@
 "use strict";
 
 function bindEvents() {
-    window.addEventListener("hashchange", function () { showPage(location.hash.slice(1)); });
+    window.addEventListener("hashchange", function () {
+        var page = location.hash.slice(1) || "translate";
+        if (page !== state.page) showPage(page);
+    });
     all("[data-nav]").forEach(function (node) { node.addEventListener("click", function () { navigate(node.dataset.nav); }); });
     el("btn-refresh-all").addEventListener("click", function () {
         if (state.page === "settings" && state.settingsDirty) { toast("仍有未保存的修改"); return; }
@@ -14,10 +17,17 @@ function bindEvents() {
     });
     el("btn-refresh-models").addEventListener("click", function () { loadModels(true); });
     bindSettingsEvents();
+    bindConnectionEvents();
 
     var zone = el("upload-zone");
-    zone.addEventListener("click", function () { if (!zone.classList.contains("disabled")) chooseSourceFile(); });
-    zone.addEventListener("keydown", function (event) { if ((event.key === "Enter" || event.key === " ") && !zone.classList.contains("disabled")) chooseSourceFile(); });
+    zone.addEventListener("click", function (event) {
+        if (event.target !== el("file-input") && !zone.classList.contains("disabled")) chooseSourceFile();
+    });
+    zone.addEventListener("keydown", function (event) {
+        if ((event.key === "Enter" || event.key === " ") && !zone.classList.contains("disabled")) {
+            event.preventDefault(); chooseSourceFile();
+        }
+    });
     zone.addEventListener("dragover", function (event) { event.preventDefault(); zone.classList.add("dragover"); });
     zone.addEventListener("dragleave", function () { zone.classList.remove("dragover"); });
     zone.addEventListener("drop", async function (event) {
@@ -39,7 +49,9 @@ function bindEvents() {
         await handleFile(file, sourceToken);
     });
     el("file-input").addEventListener("change", function () { handleFile(this.files[0]); });
-    el("btn-remove-file").addEventListener("click", async function () { if (await ensureCanReplaceFile()) resetFile(); });
+    el("btn-remove-file").addEventListener("click", chooseSourceFile);
+    el("btn-check-existing").addEventListener("click", inspectExistingTranslations);
+    el("btn-clear-file").addEventListener("click", async function () { if (await ensureCanReplaceFile()) resetFile(); });
     el("btn-preview-toggle").addEventListener("click", function () {
         el("preview-wrap").hidden = !el("preview-wrap").hidden;
         this.textContent = el("preview-wrap").hidden ? "预览" : "收起";
@@ -54,7 +66,10 @@ function bindEvents() {
     });
     ["model-select", "fast-model", "sensitive-model", "quality-model", "custom-concurrency", "custom-batch-size", "custom-max-chars", "custom-protocol"].forEach(function (id) {
         el(id).addEventListener("change", function () {
-            if (id === "model-select" && this.value) localStorage.setItem("lgt.selectedModel", this.value);
+            if (id === "model-select" && this.value) {
+                changePrimaryModel(this.value);
+                return;
+            }
             invalidatePreflight();
         });
     });
@@ -67,6 +82,12 @@ function bindEvents() {
     el("btn-export").addEventListener("click", function () { exportResult(); });
     el("btn-review-export").addEventListener("click", function () { exportResult(); });
     el("btn-export-original").addEventListener("click", function () { exportResult(true); });
+    ["btn-show-failures", "nav-review-count"].forEach(function (id) {
+        el(id).addEventListener("click", function (event) {
+            event.preventDefault();
+            openReviewSearch({ query: "", scope: "both", filter: "required" });
+        });
+    });
 
     el("review-filters").addEventListener("click", function (event) {
         var button = event.target.closest("[data-filter]");
@@ -89,11 +110,23 @@ function bindEvents() {
     el("btn-review-next").addEventListener("click", function () { loadReviewList(state.review.offset + state.review.limit).catch(function (error) { toast(error.message, "error"); }); });
     el("review-select-page").addEventListener("change", function () { toggleCurrentReviewPage(this.checked); });
     el("btn-review-clear-selection").addEventListener("click", clearReviewSelection);
-    el("btn-review-jump").addEventListener("click", jumpReview);
+    el("review-jump-form").addEventListener("submit", function (event) { event.preventDefault(); jumpReview(); });
     el("btn-review-accept").addEventListener("click", function () { saveReview("accept"); });
     el("btn-review-draft").addEventListener("click", function () { saveReview("draft"); });
     el("btn-review-preserve").addEventListener("click", function () { saveReview("preserve"); });
     el("btn-accept-selected").addEventListener("click", acceptSelected);
+    el("btn-retry-row").addEventListener("click", function () { retryTranslations("row"); });
+    el("btn-retry-selected").addEventListener("click", function () { retryTranslations("selected"); });
+    el("btn-retry-failures").addEventListener("click", function () { retryTranslations("filter"); });
+    el("retry-model").addEventListener("change", function () { state.review.retryModel = this.value; renderRetryControls(); });
+    el("btn-toggle-ai").addEventListener("click", function () {
+        var panel = el("ai-review-panel");
+        panel.open = !panel.open;
+        this.setAttribute("aria-expanded", String(panel.open));
+    });
+    el("ai-review-panel").addEventListener("toggle", function () {
+        el("btn-toggle-ai").setAttribute("aria-expanded", String(this.open));
+    });
     el("btn-ai-review-start").addEventListener("click", function () { startAIReview(el("ai-review-scope").value); });
     el("btn-ai-review-selected").addEventListener("click", function () { startAIReview("selected"); });
     el("btn-ai-review-row").addEventListener("click", function () { startAIReview("row"); });

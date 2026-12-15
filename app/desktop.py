@@ -10,6 +10,7 @@ Closing the window triggers a clean process exit.
 
 import os
 import shutil
+import socket
 import sys
 import threading
 import time
@@ -26,6 +27,7 @@ import webview
 
 from app.services.desktop_sources import desktop_source_registry
 from app.services import workspace_drafts
+from common.paths import runtime_base_dir
 
 
 class Api:
@@ -33,6 +35,18 @@ class Api:
 
     def __init__(self):
         self.pending_review_draft = False
+
+    def open_provider_login(self, url):
+        """Open the supported authorization page in the user's system browser."""
+        import webbrowser
+        from urllib.parse import urlsplit
+
+        if not isinstance(url, str) or len(url) > 3000 or not url.startswith("https://openrouter.ai/auth?"):
+            return False
+        target = urlsplit(url)
+        if target.netloc != "openrouter.ai" or target.path != "/auth" or target.fragment:
+            return False
+        return webbrowser.open(url, new=2)
 
     def set_pending_review_draft(self, pending: bool):
         """Cache frontend draft state without evaluating JavaScript during close."""
@@ -106,25 +120,28 @@ class Api:
             return {"ok": False, "error": str(e)}
 
 
-def start_server(app):
-    """Start the FastAPI/uvicorn backend in a background thread."""
-    # Disable uvicorn's default logging to avoid 'isatty' crash in PyInstaller GUI mode
-    uvicorn.run(
-        app,
-        host="127.0.0.1",
-        port=8000,
-        log_level="warning",
-        log_config=None,
-        access_log=False,
-    )
+def _desktop_socket():
+    """Reserve our own port before trusting a local health response or exposing the bridge."""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        try:
+            sock.bind(("127.0.0.1", 8000))
+        except OSError:
+            sock.bind(("127.0.0.1", 0))
+        return sock
+    except BaseException:
+        sock.close()
+        raise
 
 
-def wait_for_server_ready(request_client=requests, timeout=10.0):
+def wait_for_server_ready(request_client=requests, timeout=10.0, *, origin="http://127.0.0.1:8000"):
     """Wait for local readiness without imposing a fixed startup delay."""
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         try:
-            response = request_client.get("http://127.0.0.1:8000/health", timeout=(0.2, 0.3))
+            response = request_client.get(origin + "/health", timeout=(0.2, 0.3))
             if response.status_code == 200 and response.json().get("status") == "ok":
                 return
         except (requests.RequestException, ValueError):
@@ -133,12 +150,12 @@ def wait_for_server_ready(request_client=requests, timeout=10.0):
     raise TimeoutError("本机翻译服务未能启动")
 
 
-def build_close_handler(window, request_client=requests, pending_review_draft=None):
+def build_close_handler(window, request_client=requests, pending_review_draft=None, *, origin="http://127.0.0.1:8000"):
     """Close directly; drafts are cached as they are edited, before this event."""
     def on_closing():
         try:
             request_client.post(
-                "http://127.0.0.1:8000/api/desktop/shutdown",
+                origin + "/api/desktop/shutdown",
                 timeout=1,
             )
         except Exception:
@@ -155,27 +172,34 @@ def run_desktop(app):
         app: FastAPI application instance (passed from main.py to avoid circular imports).
     """
     try:
-        # 1. Start uvicorn in a daemon thread so it dies when main exits
+        sock = _desktop_socket()
+        port = sock.getsockname()[1]
+        origin = f"http://127.0.0.1:{port}"
+        client = requests.Session()
+        client.trust_env = False
+        server = uvicorn.Server(uvicorn.Config(
+            app, host="127.0.0.1", port=port, log_level="warning", log_config=None, access_log=False,
+        ))
         server_thread = threading.Thread(
-            target=start_server, args=(app,), daemon=True
+            target=server.run, kwargs={"sockets": [sock]}, daemon=True, name="translator-ui",
         )
         server_thread.start()
 
         # 2. Open the window as soon as the server is listening.
-        wait_for_server_ready()
+        wait_for_server_ready(client, origin=origin)
 
         # 3. Create the pywebview window (no address bar by default)
         api = Api()
         window = webview.create_window(
             title="MTool 汉化工具",
-            url="http://127.0.0.1:8000",
+            url=origin,
             width=1200,
             height=800,
             min_size=(800, 600),
             js_api=api,
         )
 
-        on_closing = build_close_handler(window, pending_review_draft=lambda: api.pending_review_draft)
+        on_closing = build_close_handler(window, client, origin=origin)
 
         try:
             window.events.closing += on_closing
@@ -215,15 +239,20 @@ def run_desktop(app):
             window.events.loaded += bind_desktop_drop
         except Exception:
             pass
-        webview.start(bind_desktop_drop)
-
-        # 5. Force clean exit. sys.exit() can leave uvicorn/pywebview worker
-        # threads alive after the window disappears, which keeps temp/source
-        # files locked on Windows.
+        try:
+            webview.start(bind_desktop_drop)
+        finally:
+            # The window can close immediately. Drain HTTP writes and let the
+            # lifespan shutdown flush checkpoints before releasing the process.
+            server.should_exit = True
+            server_thread.join(timeout=12)
+            client.close()
+            sock.close()
+        # A blocked upstream request may still own a provider worker thread.
         os._exit(0)
     except Exception as e:
         # Log unhandled exceptions to file for debugging in PyInstaller GUI mode
-        log_path = os.path.join(os.path.dirname(sys.executable), 'desktop_error.log')
+        log_path = runtime_base_dir() / "desktop_error.log"
         with open(log_path, 'w', encoding='utf-8') as f:
             import traceback
             f.write(f"Unhandled exception: {e}\n")

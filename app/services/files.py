@@ -12,6 +12,7 @@ from typing import Any
 
 from fastapi import HTTPException
 from common.files import apply_translated_output, detect_encoding, is_path_inside
+from translation.classification import has_source_japanese
 from translation.input import is_mtool_items as translation_is_mtool_items
 from translation.input import load_json_items
 from translation.input import original_text as translation_original_text
@@ -194,18 +195,24 @@ def save_mtool_upload(
     *,
     original_path: str | None = None,
 ) -> dict[str, Any]:
+    if not filename or any(ch in filename for ch in ("/", "\\", ":", "\x00")) or filename.casefold() == SESSION_METADATA_FILENAME:
+        raise HTTPException(status_code=400, detail="请提供有效的 MTool JSON 文件名")
     ext = Path(filename).suffix.lower()
     if ext != ".json":
         raise HTTPException(status_code=400, detail=f"Unsupported file format: {ext}; only MTool JSON is supported")
 
     session_id = uuid.uuid4().hex[:12]
     session_dir = Path(upload_dir) / session_id
-    session_dir.mkdir(exist_ok=True)
+    session_dir.mkdir()
 
     saved_path = session_dir / filename
-    with open(saved_path, "wb") as handle:
-        handle.write(content)
-    require_mtool_json_file(str(saved_path))
+    try:
+        saved_path.write_bytes(content)
+        require_mtool_json_file(str(saved_path))
+    except Exception:
+        saved_path.unlink(missing_ok=True)
+        session_dir.rmdir()
+        raise
 
     content_hash = _sha256_bytes(content)
     metadata = {
@@ -213,7 +220,7 @@ def save_mtool_upload(
         "session_id": session_id,
         "working_path": str(saved_path.resolve()),
         "original_path": os.path.abspath(original_path) if original_path else "",
-        "original_import_sha256": content_hash if original_path else "",
+        "original_import_sha256": content_hash,
         "original_last_known_sha256": content_hash if original_path else "",
         "last_exported_sha256": "",
         "project_name": "",
@@ -228,8 +235,43 @@ def save_mtool_upload(
         "file_size": saved_path.stat().st_size,
         "saved_path": str(saved_path),
         "original_path": metadata["original_path"],
+        "project_display_name": session_project_info(saved_path)["project_display_name"],
         "internal_files": [],
     }
+
+
+def restore_missing_source(upload_dir: str | Path, file_path: str, content: bytes) -> None:
+    """Only restore the original upload into its empty slot, never replace an existing file."""
+    from app.services.history import is_trashed, require_internal_files
+
+    require_internal_files(file_path, upload_dir)
+    source = Path(file_path)
+    metadata = load_session_metadata(source)
+    if is_trashed(file_path) or not metadata.get("original_import_sha256"):
+        raise HTTPException(409, "缺少导入记录或项目已移除，无法恢复")
+    if source.exists() or source.is_symlink():
+        raise HTTPException(409, "工作文件已存在，请刷新历史")
+    if _sha256_bytes(content) != metadata["original_import_sha256"]:
+        raise HTTPException(409, "文件内容与首次导入时不同，请选择原始 JSON。已有进度已保留。")
+    staged = source.with_name("." + uuid.uuid4().hex + ".json")
+    try:
+        with staged.open("xb") as handle:
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        require_mtool_json_file(str(staged))
+        if os.name == "nt":
+            os.rename(staged, source)
+        else:
+            os.link(staged, source)
+    except FileExistsError as exc:
+        raise HTTPException(409, "工作文件已恢复，请刷新历史") from exc
+    finally:
+        staged.unlink(missing_ok=True)
+
+
+def has_existing_translation(source: str, value: str) -> bool:
+    return bool(value.strip() and source.strip() != value.strip() and has_source_japanese(source))
 
 
 def preview_mtool_json(path: str, limit: int = 10) -> dict[str, Any]:
@@ -251,6 +293,8 @@ def preview_mtool_json(path: str, limit: int = 10) -> dict[str, Any]:
         "rows": [[str(key), str(value)] for key, value in pairs[:limit]],
         "column_count": 2,
         "total_rows": len(pairs),
+        "existing_translations": sum(has_existing_translation(key, value) for key, value in pairs),
+        "file_size": os.path.getsize(path),
         "encoding": "utf-8",
         "file_type": "json",
     }

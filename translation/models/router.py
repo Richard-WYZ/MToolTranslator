@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from translation.config import default_model, disabled_models, model_provider, ollama_host, third_party_api_config
+from translation.config import default_model, disabled_models, model_provider, ollama_host, ollama_manual_models, third_party_api_config
 from translation.models import api_client, ollama_client
 
 
@@ -43,7 +43,22 @@ def model_configuration(model: str | None = None) -> dict[str, Any]:
         cfg["model_protocols"] = dict(api_cfg.get("model_protocols") or {})
         cfg["api_protocol_mode"] = str(api_cfg.get("protocol_mode") or "legacy")
         cfg["model_endpoints"] = dict(api_cfg.get("model_endpoints") or {})
+    elif provider == "ollama":
+        cfg["base_url"] = ollama_host().rstrip("/")
     return cfg
+
+
+def connection_identity(model: str) -> dict[str, str]:
+    """Identify the destination of a resumable request, excluding secrets and model catalogs."""
+    if not model.startswith((API_PREFIX, OLLAMA_PREFIX)):
+        return {}
+    config = model_configuration(model)
+    return {key: str(config.get(key) or "").rstrip("/") for key in ("provider", "base_url", "api_profile_id")}
+
+
+def connection_changed(model: str, saved: dict[str, Any]) -> bool:
+    current = connection_identity(model)
+    return any(key in saved and str(saved[key] or "").rstrip("/") != value for key, value in current.items())
 
 
 def list_models(
@@ -66,6 +81,10 @@ def list_models(
         current = ollama_client.model_catalog_snapshot()
         local_models = current["models"] if current["available"] else []
     disabled_ollama = set(disabled_models("ollama"))
+    seen = {str(item.get("name", "")).removeprefix(OLLAMA_PREFIX) for item in local_models}
+    local_models = list(local_models) + [
+        {"name": name, "manual": True} for name in ollama_manual_models() if name and name not in seen
+    ]
     for item in local_models:
         local_item = dict(item)
         raw_name = str(local_item.get("name", ""))

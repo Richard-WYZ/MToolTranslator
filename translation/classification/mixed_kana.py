@@ -4,8 +4,10 @@ import re
 import unicodedata
 from dataclasses import asdict, dataclass
 
+from translation.protection.runtime import visible_text_ranges
 
-MIXED_KANA_NORMALIZATION_VERSION = "mixed-kana-v1-exact-suffix"
+
+MIXED_KANA_NORMALIZATION_VERSION = "mixed-kana-v1-visible-suffix"
 
 # A direct script switch is only a candidate. Japanese normally places
 # hiragana particles and inflections next to katakana words, so matches still
@@ -90,6 +92,7 @@ def normalize_mixed_kana_for_model(text: str) -> MixedKanaNormalization:
 
     parts: list[str] = []
     spans: list[MixedKanaSpan] = []
+    visible = None
     cursor = 0
     for match in HIRAGANA_KATAKANA_BOUNDARY_RE.finditer(source):
         hiragana = match.group("hiragana")
@@ -104,6 +107,10 @@ def normalize_mixed_kana_for_model(text: str) -> MixedKanaNormalization:
             continue
 
         katakana_start, katakana_end = match.span("katakana")
+        if visible is None:
+            visible = list(visible_text_ranges(source))
+        if not any(start <= match.start() and katakana_end <= end for start, end in visible):
+            continue
         parts.append(source[cursor:katakana_start])
         spans.append(
             MixedKanaSpan(
