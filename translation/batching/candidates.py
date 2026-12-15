@@ -87,6 +87,11 @@ def candidate_template_key(candidate: dict[str, Any]) -> tuple[Any, ...]:
         for line in candidate.get("scene_lines", []) or []
         if isinstance(line, dict)
     )
+    review = candidate.get("quality_retry") or {}
+    review_key = (
+        str(review.get("previous", "")),
+        tuple(str(issue) for issue in review.get("issues", [])),
+    ) if review else ()
     return (
         str(candidate.get("protected", candidate.get("text", ""))),
         bool(candidate.get("short_label", False)),
@@ -95,6 +100,7 @@ def candidate_template_key(candidate: dict[str, Any]) -> tuple[Any, ...]:
         term_hits,
         contexts,
         scene_lines,
+        review_key,
     )
 
 __all__ = ["candidate_template_key", "prepare_model_candidate", "reindex_candidates"]

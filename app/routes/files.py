@@ -10,9 +10,10 @@ from fastapi import APIRouter, File, Form, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse
 from starlette.background import BackgroundTask
 
-from app.schemas import DesktopImportRequest, ExportFinalizeRequest, ExportRequest
+from app.schemas import DesktopImportRequest, ExistingTranslationsRequest, ExportFinalizeRequest, ExportRequest
 from app.services.desktop_sources import desktop_source_registry, validate_desktop_source
 from app.services.files import export_mtool_json, preview_mtool_json, save_mtool_upload, translation_output_state
+from app.services.task_coordinator import default_task_coordinator
 
 
 class TaskLike(Protocol):
@@ -41,6 +42,7 @@ def create_router(
             and summary.pending == 0
             and summary.review_required == 0
             and summary.translated_needs_review == 0
+            and summary.derived_review_entries == 0
         )
 
     def finalize_safely(file_path: str) -> dict[str, Any]:
@@ -103,9 +105,44 @@ def create_router(
         """Read first N MTool JSON entries."""
         return preview_mtool_json(path, limit)
 
+    @router.post("/api/history/session/relink")
+    def relink_project(file_path: str = Form(...), file: UploadFile = File(...)):
+        from app.services.files import restore_missing_source
+        from app.services.history import require_project
+
+        if not file.filename or Path(file.filename).suffix.lower() != ".json":
+            raise HTTPException(400, "请选择最初导入的 JSON 文件")
+        source = require_project(file_path, upload_dir, tasks, ai_tasks=ai_review_tasks)
+        try:
+            with default_task_coordinator().cleanup_reservation(source):
+                ensure_import_available()
+                restore_missing_source(upload_dir, source, file.file.read())
+        except RuntimeError as exc:
+            raise HTTPException(409, detail=str(exc)) from exc
+        return {"ok": True, "file_path": source}
+
+    @router.post("/api/review/import")
+    def import_existing_translations(req: ExistingTranslationsRequest):
+        """Check the values of one previously uploaded file, entirely offline."""
+        from app.services.existing_translations import import_for_review
+
+        try:
+            with default_task_coordinator().cleanup_reservation(req.file_path):
+                ensure_import_available()
+                return import_for_review(upload_dir, req.session_id, req.file_path)
+        except (FileExistsError, RuntimeError) as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
     @router.post("/api/export")
-    async def export_file(req: ExportRequest):
+    def export_file(req: ExportRequest):
         """Export translated MTool JSON."""
+        try:
+            with default_task_coordinator().cleanup_reservation(req.file_path):
+                return export_reserved(req)
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    def export_reserved(req: ExportRequest):
         session_dir = Path(upload_dir) / req.session_id
         source_path = req.file_path
 

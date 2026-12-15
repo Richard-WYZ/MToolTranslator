@@ -1,10 +1,13 @@
 from __future__ import annotations
 import hashlib
+from dataclasses import replace
+from time import monotonic
 from typing import Any, Callable, TYPE_CHECKING
 import translation.checkpoint as checkpoint
 import translation.usage as token_usage
-from translation.batching import BatchJob, candidate_needs_sensitive_repair, reindex_candidates
+from translation.batching import BatchJob, BatchTranslationError, candidate_needs_sensitive_repair, reindex_candidates
 from translation.output import write_json_items
+from translation.workflow.aligned_lines import LineTargets, defer_aligned_lines, validate_aligned_lines
 from translation.workflow.parallel_decisions import partition_primary_result
 from translation.workflow.parallel_progress import apply_parallel_results, finalize_parallel_run
 from translation.workflow.parallel_repair import (
@@ -28,6 +31,12 @@ from translation.workflow.parallel_support import (
     _sensitive_single_retry_model,
 )
 from translation.workflow.parallel_decisions import _STRUCTURAL_QUALITY_ISSUE_TYPES
+from translation.workflow.primary_recovery import (
+    defer_single_model_repairs,
+    finish_single_model_repair,
+    invalid_response_payloads,
+    split_partial_response,
+)
 
 ProgressCallback = Callable[[dict[str, Any]], None]
 
@@ -73,6 +82,7 @@ class EventBatchWorkflow:
         self.processed_targets = 0
         self.collection_records: list[dict[str, Any]] = []
         self.result_records: list[dict[str, Any]] = []
+        self.last_checkpoint = monotonic()
         self.deferred_confirmed_terms: dict[tuple[str, str], dict[str, Any]] = {}
         self.parent_fallback_buffer: list[dict[str, Any]] = []
         self.pending_parent_repairs: dict[
@@ -85,6 +95,13 @@ class EventBatchWorkflow:
             dict[str, Any],
         ] = {}
         self.remaining_parent_jobs = 0
+        self.remaining_primary_jobs = 0
+        self.single_model = not (
+            batch_cfg.get("api_model_routing_enabled") or batch_cfg.get("api_sensitive_routing_enabled")
+        )
+        self.single_model_repairs: list[dict[str, Any]] = []
+        self.deferred_lines: LineTargets = {}
+        self.line_fallbacks: list[dict[str, Any]] = []
         self.quality_model = ""
         self.quality_options: dict[str, Any] = {}
         self.sensitive_options: dict[str, Any] = {}
@@ -100,6 +117,12 @@ class EventBatchWorkflow:
     ) -> None:
         if not candidates:
             return
+        if self.deferred_lines:
+            reusable, fallback = validate_aligned_lines(
+                candidates, payloads, self.deferred_lines, self.pipeline._finish_batch_translation,
+            )
+            self.line_fallbacks.extend(fallback)
+            candidates = candidates + reusable
         self.processed_targets = apply_parallel_results(
             pipeline=self.pipeline,
             deferred_confirmed_terms=self.deferred_confirmed_terms,
@@ -116,6 +139,13 @@ class EventBatchWorkflow:
             model_identifier=model,
             retry_count=retry_count,
         )
+        # Long model calls can take minutes to fill the normal 1,000-row
+        # buffer. Journal completed work between responses as well.
+        if self.result_records and monotonic() - self.last_checkpoint >= 3:
+            checkpoint.save_progress_many(self.file_path, self.result_records)
+            self.result_records.clear()
+        if not self.result_records:
+            self.last_checkpoint = monotonic()
 
     def process_parent_repair_requests(
         self,
@@ -592,8 +622,30 @@ class EventBatchWorkflow:
 
     def on_result(self, job: BatchJob, result: Any) -> list[BatchJob]:
         self.pipeline._check_control_flags()
-        if job.batch_id.startswith("api_parent_first_"):
-            return self._on_parent_first(job, result)
+        followups = self._dispatch_result(job, result)
+        if self.line_fallbacks and (len(self.line_fallbacks) >= self.batch_size or not self.deferred_lines):
+            # Unverified lines go through the same bounded scheduler, recovery
+            # and progress accounting as ordinary independent translations.
+            jobs = _event_primary_jobs(
+                self.pipeline, self.line_fallbacks,
+                prefix="api_event_line", priority=10,
+                batch_size=self.batch_size, max_batch_chars=self.max_batch_chars,
+                batch_options=self.batch_options, configured_protocol=self.configured_protocol,
+                batch_protocol=self.batch_protocol, batch_cfg=self.batch_cfg,
+            )
+            self.remaining_primary_jobs += len(jobs)
+            followups.extend(jobs)
+            self.line_fallbacks.clear()
+        return followups
+
+    def _dispatch_result(self, job: BatchJob, result: Any) -> list[BatchJob]:
+        if job.batch_id.startswith("api_event_single_repair_"):
+            payloads = finish_single_model_repair(job, result, self.pipeline._finish_batch_translation)
+            self.apply_results(
+                job.candidates, payloads, batch_id=job.batch_id,
+                model=str(job.model or self.pipeline.model), retry_count=int(result.attempts) - 1,
+            )
+            return []
         if job.batch_id.startswith("api_event_quality_"):
             return self._on_quality(job, result)
         if job.batch_id.startswith("api_event_sensitive_parent_"):
@@ -602,11 +654,46 @@ class EventBatchWorkflow:
             return self._on_sensitive_terminal(job, result)
         if job.batch_id.startswith("api_event_sensitive_r"):
             return self._on_sensitive_round(job, result)
-        return self._on_primary(job, result)
+
+        if job.batch_id.startswith("api_parent_first_"):
+            followups = self._on_parent_first(job, result)
+            self.remaining_primary_jobs += len(followups)
+        else:
+            job, result, followups = split_partial_response(job, result, single_model=self.single_model)
+            self.remaining_primary_jobs += len(followups) - 1
+            if job.candidates:
+                followups.extend(self._on_primary(job, result))
+
+        # Sparse failures from neighboring batches share one repair request.
+        # Flush the tail once no parent or primary jobs can add more failures.
+        repair_size = min(12, self.batch_size)
+        if self.single_model_repairs and (
+            len(self.single_model_repairs) >= repair_size
+            or not (self.remaining_parent_jobs or self.remaining_primary_jobs)
+        ):
+            jobs = _event_primary_jobs(
+                self.pipeline, self.single_model_repairs,
+                prefix="api_event_single_repair", priority=0,
+                batch_size=repair_size, max_batch_chars=self.max_batch_chars,
+                batch_options=self.batch_options, configured_protocol="json",
+                batch_protocol="json", batch_cfg=self.batch_cfg,
+            )
+            followups.extend(replace(repair, retry_limit=0) for repair in jobs)
+            self.single_model_repairs.clear()
+        return followups
 
     def _on_primary(self, job: BatchJob, result: Any) -> list[BatchJob]:
         followups: list[BatchJob] = []
         model = str(job.model or self.pipeline.model)
+        if (
+            self.single_model and isinstance(result.error, BatchTranslationError)
+            and any(item.get("_prior_attempts") for item in job.candidates)
+        ):
+            self.apply_results(
+                job.candidates, invalid_response_payloads(job, result.error),
+                batch_id=job.batch_id, model=model, retry_count=0,
+            )
+            return []
         payloads = _finish_api_batch_result(
             self.pipeline,
             job,
@@ -619,12 +706,16 @@ class EventBatchWorkflow:
                                             model=model, attempts=result.attempts)
         accepted, payloads = decision.accepted, decision.payloads
         quality_candidates, sensitive_candidates = decision.quality, decision.sensitive
+        if self.single_model:
+            accepted = defer_single_model_repairs(
+                accepted, payloads, self.single_model_repairs, result.attempts,
+            )
         self.apply_results(
             accepted,
             payloads,
             batch_id=result.batch_id,
             model=model,
-            retry_count=max(0, int(result.attempts) - 1),
+            retry_count=int(result.attempts) - 1,
         )
         if quality_candidates and self.quality_model:
             followups.extend(_event_quality_jobs(
@@ -701,6 +792,10 @@ class EventBatchWorkflow:
                 )
             self.quality_model = str(self.batch_cfg.get("api_quality_model") or "")
 
+            if (self.mtool and self.single_model and self.batch_cfg.get("mtool_aligned_lines_enabled")
+                    and self.batch_cfg.get("mtool_composition_enabled", True)
+                    and not self.batch_cfg.get("mtool_parent_first_enabled") and model_candidates):
+                model_candidates, self.deferred_lines = defer_aligned_lines(self.translated_items, model_candidates)
             parent_jobs, _parent_job_map, standalone_candidates = (
                 _build_parent_first_jobs(
                     self.pipeline,
@@ -737,7 +832,7 @@ class EventBatchWorkflow:
                 batch_cfg=self.batch_cfg,
             )
 
-
+            self.remaining_primary_jobs = len(primary_jobs)
             initial_jobs = _interleave_event_jobs(
                 parent_jobs,
                 primary_jobs,
@@ -753,6 +848,8 @@ class EventBatchWorkflow:
                 check_stop=self.pipeline._check_control_flags,
                 admission_policy=admission_policy,
             )
+            if self.deferred_lines or self.line_fallbacks:
+                raise RuntimeError("分行翻译未全部完成，可从断点继续")
             self.pipeline._api_admission_snapshot = (
                 admission_policy.snapshot()
                 if admission_policy is not None

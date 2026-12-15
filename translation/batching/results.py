@@ -44,12 +44,15 @@ def apply_batch_translation_results(
             record["batch_id"] = batch_id
         if model_identifier is not None:
             record["model_identifier"] = model_identifier
+        # A blocked follow-up has zero attempts. Count transmissions across
+        # stages first, then subtract the original try and clamp at zero.
+        prior_attempts = int(candidate.get("_prior_attempts", 0))
         if retry_count is not None:
-            record["retry_count"] = max(0, int(retry_count))
+            record["retry_count"] = max(0, prior_attempts + int(retry_count))
         if candidate.get("sensitive_repair_retry_count") is not None:
             record["retry_count"] = max(
                 0,
-                int(candidate["sensitive_repair_retry_count"]),
+                prior_attempts + int(candidate["sensitive_repair_retry_count"]),
             )
         if candidate.get("sensitive_adult"):
             record["sensitive_adult"] = True

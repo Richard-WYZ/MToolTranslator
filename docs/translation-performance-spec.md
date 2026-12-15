@@ -1,59 +1,93 @@
-# Translation Performance And Quality Spec
+# MTool translation performance and quality
 
-## Target
+## What to measure
 
-Translate `test_work/ManualTransFile.json` from a clean checkpoint with high-quality Simplified Chinese output. Five minutes is the stretch target; the hard acceptance limit is under 30 minutes.
+Measure from a fresh working copy. Count the ordered source keys, initial
+model candidates, actual model requests, retries, tokens, wall time,
+unresolved failures and manual edits preserved. Record the provider,
+model, prompt version and batch settings. Run a second pass on the same
+checkpoint to verify reuse. Provider latency and token prices vary.
 
-## Current Baseline Facts
+The earlier 61,977-entry benchmark targeted a run under 30 minutes, with
+five minutes as a stretch goal. Keep that fixture for historical comparisons.
+Validate a representative sample before projecting any full-file runtime.
 
-- Non-empty entries: 61977.
-- Duplicate entries: 0 in the current sample, so cache hits cannot solve throughput.
-- Current deterministic coverage: 6103 entries, including non-Japanese resources, code, URLs, plugin fields, numeric IDs, and fixed UI terms.
-- Current model-bound entries: 55874.
-- Per-cell model calls cannot meet the time target.
+## Default single-model API path
 
-## Required Strategy
+1. Preserve resources and commands. Resolve fixed labels, terminology and
+   unambiguous duplicates locally. Keep original keys, order and layout.
+2. Translate sentences split at a Japanese particle or inflection together.
+   If a paragraph has a unique consecutive run of matching standalone keys,
+   defer eligible plain lines. Only reuse a line after checking the whole
+   output, individual text, layout and length. Queue the rest independently.
+3. Start with up to four concurrent requests. Aim for 20 items and 1,600
+   characters per batch, accounting for shared context and allowing a single
+   longer item. The concurrency controller responds to provider feedback.
+   Group small compatible requests without mixing model routes.
+4. Use compact JSON with explicit item IDs. Recover unambiguous complete
+   entries from truncated responses. Requeue missing IDs and coalesce
+   repairable failures. Authentication, quota and transport failures have
+   separate handling. Never assume a missing line maps to the next ID.
+5. Recheck the serialized result. A linked issue on a generated paragraph
+   is handled at the source line. A paragraph with its own issue stays in
+   the queue. Preserve manual drafts and confirmations across retries and
+   checkpoint recovery.
 
-1. Run deterministic rules first.
-2. Batch remaining MTool/JSON entries by prompt profile. Prefer stable medium batches over oversized batches that risk item drift.
-3. Use an uncensored, localization-specific batch prompt for adult/NSFW labels and descriptions.
-4. Parse batch output as structured JSON and validate item counts/indexes.
-5. Fall back only failed batch items to smaller batches or per-cell translation.
-6. Store quality issues in checkpoint entries.
-7. Keep glossary confirmation conservative; use confirmed terms in prompts but do not auto-confirm generic labels.
+Custom, multi-model and local profiles can use different settings. The
+preflight count includes candidate lines whose reuse still depends on model
+output. Confirmed terms, checkpoints and repair requests affect actual usage.
 
-## Quality Gates
+## Offline comparison
 
-Each translated cell should be checked for:
+The same 22 MTool exports were read locally with the original and updated
+rules. Counts below exclude empty keys. Classification used no preloaded
+glossary. The original files stayed unchanged.
 
-- Remaining Japanese kana.
-- Ordinary English residue.
-- Suspicious model artifacts.
-- Lost version/bracket markers.
-- Excessive expansion, especially for short labels.
-- Missing confirmed terminology.
+| Stage | Entries |
+| --- | ---: |
+| All original keys, including blanks | 650,625 |
+| Previous candidates after rules and composition | 470,813 |
+| Updated candidates after rules and composition | 455,213 |
+| Additional standalone lines initially deferred | 23,027 |
+| Estimated first-pass entries after deferral | 432,186 |
 
-## Benchmark Commands
+Rules and composition removed 15,600 requests for individual text entries
+(3.31% of the previous candidate count). With conditional line deferral,
+38,627 fewer entries enter the first pass (8.20%). A failed alignment can
+add lines back. These counts measure entries, while one network request
+typically contains many entries. Most of the savings came from a few files.
 
-Dry-run classification, no model calls:
+A separate offline test imported a copy of an existing 25,157-entry
+translation in 1.34 seconds. Of its 2,324 failures, 1,941 involved recognized
+translated display-field names. Local repair took 2.25 seconds, leaving 383
+failures. Undo restored all 1,941 entries in 1.35 seconds. Every key, value
+and position matched the initial working copy. This field pattern is
+game-specific.
 
-```bash
-python tools/benchmark_manual_trans_file.py
+## Model sample
+
+A synthetic set contained 12 two-line passages and their 24 individual lines.
+The final `group/light` sample used the single-model API profile with name
+preflight and network retries disabled for measurement. A single request
+carried 14 entries, and 22 lines were reused. The run took 11.38 seconds
+and reported 3,705 tokens. All 36 results passed automated checks. The
+unchanged second run used no additional requests. The model alias and
+provider can change. This is a small sample. Assess style, omitted subjects,
+timing, numbers and speaker relationships by reading the result in context.
+
+## Repeatable checks
+
+Use a temporary working copy and synthetic inputs. The following focused
+tests use local stubs and cover partial responses, line reuse, manual edits,
+offline import, scoped retries and undo.
+
+```powershell
+python -B -m pytest -q tests/test_throughput_improvements.py tests/test_game_text_quality.py tests/test_existing_retry.py
 ```
 
-Small real-model sample after Ollama is running:
-
-```bash
-python tools/benchmark_manual_trans_file.py --sample-size 40 --batch-size 40 --max-batch-chars 4000
-python tools/benchmark_manual_trans_file.py --sample-size 80 --batch-size 80 --max-batch-chars 8000
-```
-
-Use the reported `estimated_full_minutes`, `refusal_count`, and `issue_counts` to choose batch settings. Prefer the largest batch that keeps parsing stable and quality issue rates low. On the current qwen3:4b-instruct setup, 40/4000 is the quality-first default; 80-item batches are slower on this machine, and 160-item batches have shown missing indexes.
-
-## Architecture Direction
-
-- `label_rules`: classification and deterministic translations.
-- `quality`: output issue detection.
-- `batch`: batch prompt construction, parsing, and validation.
-- `pipeline`: translation orchestration and persistence.
-- API/UI layers should not contain translation policy.
+For a local dry run, use `tools/benchmark_manual_trans_file.py` with the
+desired file and no inference sample. For a live comparison, keep the same
+source entries, controlled provider, output limit and concurrency. Check
+refusals, missing IDs, kana residue, control codes, variable order, numeric
+signs, percentage and time units, glossary matches, and expansion of short
+labels. Record total tokens and actual provider charges separately.

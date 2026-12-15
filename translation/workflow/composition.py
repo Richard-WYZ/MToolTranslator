@@ -28,7 +28,7 @@ def finalize_mtool_compositions(
     processed_targets = apply_mtool_compositions(
         plan,
         translated_items=translated_items,
-        checkpoint_entries=checkpoint.load_progress(file_path),
+        checkpoint_entries=checkpoint.load_progress(file_path, share_model_configuration=True),
         file_path=file_path,
         progress_records=records,
         processed_targets=processed_targets,
@@ -77,10 +77,12 @@ def _repair_copied_context_lines(
     model = str(cfg.get("api_quality_model") or pipeline.model)
     options = default_batch_options(cfg)
     records: list[dict[str, Any]] = []
-    entries = checkpoint.load_progress(file_path)
+    entries = checkpoint.load_progress(file_path, share_model_configuration=True)
     for row, previous in sorted(contaminated.items()):
         pipeline._check_control_flags()
         source = str(translated_items[row][0])
+        if checkpoint.manual_review_matches(entries.get((row, 0)), source):
+            continue
         candidate = prepare_model_candidate(
             batch_i=0, idx=row, source=source, glossary=pipeline.glossary,
         )

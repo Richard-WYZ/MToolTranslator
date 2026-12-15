@@ -9,6 +9,7 @@ from translation.batching import (
     prepare_model_candidate,
     reindex_candidates,
 )
+from translation.batching.execution import partition_partial_batch, transport_failure_payloads
 from translation.protection import protect_symbols
 from translation.quality import apply_source_conditioned_fixes, new_issues, translation_issues
 
@@ -576,19 +577,14 @@ def _finish_api_batch_result(
     translated_payloads: dict[int, tuple[str, str, list[dict[str, Any]]]] = {}
     retry_candidates = job.candidates
     if isinstance(result.error, BatchTranslationError) and result.error.partial_results:
+        accepted, retry_candidates = partition_partial_batch(job.candidates, result.error)
         translated_payloads.update({
             candidate["idx"]: pipeline._finish_batch_translation(
                 candidate,
                 result.error.partial_results[candidate["i"]],
             )
-            for candidate in job.candidates
-            if candidate["i"] in result.error.partial_results
+            for candidate in accepted
         })
-        retry_candidates = [
-            candidate
-            for candidate in job.candidates
-            if candidate["i"] in result.error.retry_indexes
-        ]
     routing_cfg = batch_cfg or {}
     fast_model = str(routing_cfg.get("api_fast_model") or "")
     quality_model = str(routing_cfg.get("api_quality_model") or "")
@@ -626,23 +622,12 @@ def _finish_api_batch_result(
             model=job.model,
         ))
     elif terminal_transport_failure:
-        issue_type = (
-            "api_quota_exhausted"
-            if bool(getattr(result.error, "quota_exhausted", False))
-            else "api_batch_transport_error"
-        )
-        translated_payloads.update({
-            candidate["idx"]: (
-                candidate["source"],
-                "review_required",
-                [{"type": issue_type, "message": str(result.error)}],
-            )
-            for candidate in retry_candidates
-        })
-    for idx_key, (translated, status, issues) in list(translated_payloads.items()):
+        return transport_failure_payloads(retry_candidates, result.error)
+    for candidate in retry_candidates:
+        idx_key = candidate["idx"]
+        translated, status, issues = translated_payloads[idx_key]
         issues = list(issues)
-        source = next((candidate["source"] for candidate in job.candidates if candidate["idx"] == idx_key), "")
-        if (issues or status == "review_required") and not terminal_transport_failure:
+        if issues or status == "review_required":
             issues.append({
                 "type": "api_parallel_batch_retry_failed",
                 "message": str(result.error),
@@ -661,6 +646,6 @@ def _finish_api_batch_result(
                 ),
             })
         if status != "review_required":
-            status = pipeline._status_for_output(source, translated, issues)
+            status = pipeline._status_for_output(candidate["source"], translated, issues)
         translated_payloads[idx_key] = (translated, status, issues)
     return translated_payloads

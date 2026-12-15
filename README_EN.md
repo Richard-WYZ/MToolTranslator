@@ -6,10 +6,10 @@ English | [简体中文](README.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 MToolTranslator is an experimental Japanese game-localization tool built around
-the [MTool](https://mtool.app/) workflow. It reads flat JSON exported by MTool,
-translates Japanese values into Simplified Chinese, preserves source keys and
-syntax, and provides dynamic terminology, resumable checkpoints, validation,
-and a human-review UI.
+the [MTool](https://mtool.app/) workflow. In a flat `ManualTransFile.json`,
+the keys are the original Japanese text. The values can be blank, copies of
+the keys, or existing translations. Translate a new file into Simplified
+Chinese or inspect and repair an existing translation.
 
 > [!WARNING]
 > The current version supports **Japanese to Simplified Chinese only**. It is
@@ -48,26 +48,57 @@ development takes place on `dev`; `master` is reserved for stable releases.
 
 ## Usage
 
+For the current source version on Windows, install the dependencies and
+double-click [启动翻译.cmd](启动翻译.cmd). Use `--check` to verify that a
+compatible Python environment is available before launching the desktop UI.
+
 ### Portable Windows build
 
 1. Download the Windows x64 ZIP from [Releases](https://github.com/Richard-WYZ/MToolTranslator/releases).
 2. Extract it to a writable directory and open `MToolTranslator.exe`.
-3. In Settings, add a provider, enter its endpoint and API key, then confirm
-   the key. Fetch the model list and choose a default model.
-4. Export `ManualTransFile.json` from MTool, import it into MToolTranslator,
-   and start the translation.
-5. Review the translated text, then use **Save As** to export the JSON and
-   load it in MTool.
+3. Drop `ManualTransFile.json` on the translation page. If it contains
+   translations, **检查已有译文** checks a copy locally without a model.
+   **重新翻译全文** starts over from the Japanese keys.
+4. For a new translation, use Quick setup in Settings, choose a model and start.
+5. Review the text and export a copy for MTool. Desktop mode also offers an
+   explicit option to back up and overwrite the original.
+
+To upgrade, close the app and replace the EXE in place to keep your configuration and project history.
+
+### Quick setup
+
+Choose a local service, browser authorization, or manual API setup.
+Enter a model ID to skip discovery. See [Model connections and upgrades](docs/model-connections.md#quick-setup).
 
 ### Review and export
 
-Search by source text or translation and use the status filters to find entries
-that need attention. Edits autosave as drafts. Confirm an entry once you have
-reviewed it. You can also run AI review before exporting.
+- Open the red failure count in the navigation bar or project history. Search
+  the source, translation, or reason, including full-width and half-width
+  variants. Use the row number to jump directly to an entry.
+- Edits autosave as drafts. Press `Ctrl+Enter` to confirm and advance,
+  `Alt+Left/Right` to navigate, and `Ctrl+F` to search.
+- Retry a row, a selection, or the failures in the current search. **仅本机修复**
+  applies conservative local fixes. With a model selected, only remaining
+  items go to the model. Drafts, manual confirmations and explicitly preserved
+  entries stay intact. Resume a stopped retry or undo applied changes.
+  Undo skips later manual edits.
+- Optional AI review can use a second verifier and several rounds. Choose
+  quick retry for a single pass through unresolved translations.
+- Reopen a working copy in project history after exporting. Changing models
+  or translation rules can invalidate some machine translations on resume.
 
-Project history lets you reopen a working copy and resume from a checkpoint.
-Once translation or AI review has finished and the output is structurally
-complete, you can export a copy, continue reviewing, and export again.
+### Recovery
+
+Filter project history by **需要恢复**. Browse saved output, resume translation
+or continue an interrupted retry. Unfinished requests can be billed again.
+Restore missing output from a complete checkpoint, or reselect the original
+JSON when its saved fingerprint matches. An intact translation can be
+downloaded even when its checkpoint is damaged. The editor lets you compare
+recovered drafts with the latest on-disk translation.
+
+Removal moves the project to **最近删除**. Restore it later or explicitly
+confirm permanent deletion of the managed working files. If deletion was
+interrupted, only surviving files can be restored.
 
 ### Run from source
 
@@ -97,11 +128,11 @@ Development builds are written to isolated
 build must run from a clean `master` matching `origin/master`:
 
 ```powershell
-tools\build.ps1 -Version 0.2.6
+tools\build.ps1 -Version (Get-Content -Raw VERSION).Trim()
 ```
 
 Release output is written to
-`build/dist/MToolTranslator-v0.2.6-windows-x64/` and initially contains only
+`build/dist/MToolTranslator-v<VERSION>-windows-x64/` and initially contains only
 `MToolTranslator.exe`. Existing output directories and their runtime files are
 never overwritten or cleaned automatically.
 
@@ -126,9 +157,9 @@ MTool exports ManualTransFile.json
  checkpoints/review + MTool-compatible JSON
 ```
 
-The output preserves every source key, key order, and JSON shape. Entries
-without Japanese text keep their original values. Each entry ends as `translated`, `preserved`,
-`translated_needs_review`, or `review_required`.
+Output keeps the source keys and order. The single-model API profile can
+reuse lines from an unambiguous, jointly translated paragraph. Lines that
+fail individual checks return to the normal translation queue.
 
 ## Architecture
 
@@ -147,6 +178,11 @@ classification, terminology, and quality policy stay provider-neutral. See
 [Software Architecture](docs/software-architecture.md) for details.
 
 ## Models and configuration
+
+For a quick start, choose a lightweight model under **联网 · 单模型**.
+This profile initially allows up to four concurrent requests and targets
+20 items and 1,600 characters per batch. Concurrency adapts to responses.
+Checkpoint reuse, validated line reuse and retries affect actual usage.
 
 Use Settings to add or switch provider profiles. Each profile keeps its own
 endpoint, API key, model list, and default model. The app saves settings

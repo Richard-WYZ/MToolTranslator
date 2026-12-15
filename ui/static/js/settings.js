@@ -32,18 +32,16 @@ function initializeModelCatalog() {
         return model.provider === "ollama";
     }).map(function (model) {
         return modelLabel(model.id || model.name);
-    })).concat(Array.from(localDisabled));
+    })).concat(Array.from(localDisabled), ollama.manual_models || []);
     state.modelCatalog.ollama = Array.from(new Set(localNames)).map(function (name) {
         return modelCatalogEntry("ollama", name, !localDisabled.has(name));
     });
     var configured = String(settings.default_model || "");
-    var parts = configured.split(":", 2);
-    if (parts.length === 2 && parts[1] && state.modelCatalog[parts[0]]
-        && !state.modelCatalog[parts[0]].some(function (item) { return item.id === configured; })) {
-        state.modelCatalog[parts[0]].push(modelCatalogEntry(
-            parts[0],
-            parts[1],
-            !(parts[0] === "api" ? apiDisabled : localDisabled).has(parts[1])
+    var split = configured.indexOf(":"), provider = configured.slice(0, split), name = configured.slice(split + 1);
+    if (split > 0 && name && state.modelCatalog[provider]
+        && !state.modelCatalog[provider].some(function (item) { return item.id === configured; })) {
+        state.modelCatalog[provider].push(modelCatalogEntry(
+            provider, name, !(provider === "api" ? apiDisabled : localDisabled).has(name)
         ));
     }
 }
@@ -75,9 +73,9 @@ function renderSettings() {
     el("settings-clear-key").checked = false;
     el("settings-key-state").textContent = api.api_key_configured
         ? "已配置" : "未配置";
-    el("settings-connect-note").textContent = !api.api_key_configured ? "尚未连接"
-        : (api.models || []).length ? "已读取 " + api.models.length + " 个模型" : "";
     renderSettingsModelPicker();
+    el("settings-connect-note").textContent = currentModelCatalog().length
+        ? "已读取 " + currentModelCatalog().length + " 个模型" : "请连接服务或手动添加模型";
     el("settings-default-model").value = settings.default_model || "";
     renderSettingsStatus();
     updateSettingsControls();
@@ -110,6 +108,7 @@ function renderProviderPicker() {
 
 function renderActiveProviderNote() {
     var creating = state.settingsApiProfileId !== (state.settings || {}).active_api_profile;
+    el("settings-active-provider").hidden = !creating;
     el("settings-active-provider").textContent = creating ? "新增提供商" : activeApiProviderName();
 }
 
@@ -121,6 +120,7 @@ function updateApiProtocolOptions() {
 }
 
 function newApiProvider() {
+    if (typeof openConnectionSetup === "function") return openConnectionSetup();
     if (state.settingsDirty) return;
     state.settingsApiProfileId = "provider-" + Date.now().toString(36);
     el("settings-provider").value = "api";
@@ -226,10 +226,12 @@ function renderModelPickerMetadata() {
     var provider = currentSettingsProvider();
     var catalog = currentModelCatalog();
     var enabled = catalog.filter(function (item) { return item.enabled; });
-    ["settings-api-profiles-field", "settings-profile-name-field", "settings-preset-field"].forEach(function (id) {
+    ["settings-api-profiles-field", "settings-profile-name-field", "settings-preset-field", "settings-endpoint-field"].forEach(function (id) {
         el(id).hidden = provider !== "api";
     });
     el("settings-key-field").hidden = provider !== "api";
+    el("settings-ollama-field").hidden = provider !== "ollama";
+    el("settings-advanced").hidden = provider !== "api";
     el("settings-model-summary").textContent = enabled.length + " / " + catalog.length
         + " 个模型已启用 · " + (provider === "api" ? el("settings-profile-name").value || activeApiProviderName() : "本地 Ollama");
     var selected = el("settings-default-model").value;
@@ -303,18 +305,25 @@ function settingsValidationMessage(connectionOnly) {
     if (provider === "api") {
         if (!el("settings-profile-name").value.trim()) return "请填写提供商配置名称";
         var editingActive = state.settingsApiProfileId === state.settings.active_api_profile;
+        if (connectionOnly && el("settings-clear-key").checked) return "请先处理待清除的密钥";
         var hasKey = (editingActive && (state.settings.api || {}).api_key_configured)
             || Boolean(el("settings-api-key").value.trim());
-        if (!hasKey) return "联网 API 需要有效密钥";
+        if (!hasKey && !settingsKeyOptional()) return "请填写 API 密钥";
         if (el("settings-api-style").value !== "opencode_go"
             && !el("settings-base-url").value.trim()) return "兼容 API 需要 Base URL";
     }
     return "";
 }
 
+function settingsKeyOptional() {
+    return typeof setupSupportsKeyless === "function"
+        && setupSupportsKeyless(el("settings-api-preset").value, el("settings-base-url").value);
+}
+
 function updateSettingsControls() {
     var active = settingsTaskIsActive(), operationsBlocked = active || benchmarkIsActive();
     var busy = Boolean(state.settingsBusy);
+    if (typeof syncConnectionControls === "function") syncConnectionControls(operationsBlocked || busy || !state.settings);
     var writable = !state.settings || !state.settings.file || state.settings.file.writable;
     var secretDirty = Boolean(el("settings-api-key").value.trim() || el("settings-clear-key").checked);
     var autosaving = Boolean(state.settingsAutosaving);
@@ -324,7 +333,7 @@ function updateSettingsControls() {
     el("settings-dirty-badge").className = "status-badge "
         + (busy || autosaving ? "running" : saveError || secretDirty ? "warning" : "neutral");
     el("settings-dirty-badge").textContent = busy
-        ? { loading: "正在加载", saving: "正在保存", connecting: "正在连接并读取模型", discovering: "正在获取模型", testing: "正在测试模型", switching: "正在切换提供商" }[state.settingsBusy]
+        ? { loading: "正在加载", saving: "正在保存", connecting: "正在连接", authorizing: "等待授权", discovering: "正在获取模型", testing: "正在测试模型", switching: "正在切换提供商" }[state.settingsBusy]
         : autosaving ? "自动保存中" : saveError ? "保存失败" : secretDirty ? "密钥待确认" : state.settingsDirty ? "待自动保存" : "已保存";
     el("btn-settings-refresh").disabled = busy || autosaving;
     el("settings-api-profile").disabled = operationsBlocked || busy || autosaving || state.settingsDirty;
@@ -332,8 +341,12 @@ function updateSettingsControls() {
     var connectionValidation = settingsValidationMessage(true);
     el("btn-settings-connect").disabled = operationsBlocked || busy || !writable || Boolean(connectionValidation);
     el("btn-settings-discover").disabled = el("btn-settings-connect").disabled;
-    var missingSavedKey = currentSettingsProvider() === "api" && !(state.settings && state.settings.api && state.settings.api.api_key_configured);
-    el("btn-settings-connect").textContent = missingSavedKey ? "保存密钥并获取模型" : "连接并获取模型";
+    var missingSavedKey = currentSettingsProvider() === "api" && !settingsKeyOptional() && !(state.settings && state.settings.api && state.settings.api.api_key_configured);
+    var savingKey = currentSettingsProvider() === "api" && (missingSavedKey || secretDirty);
+    el("btn-settings-connect").textContent = savingKey ? "保存密钥并获取模型" : "连接并获取模型";
+    el("btn-settings-connect").title = connectionValidation || el("btn-settings-connect").textContent;
+    el("btn-settings-discover").textContent = savingKey ? "保存密钥并刷新" : "刷新目录";
+    el("btn-settings-save").hidden = !secretDirty || currentSettingsProvider() !== "api";
     el("btn-settings-save").disabled = operationsBlocked || busy || !writable || !secretDirty
         || (!el("settings-clear-key").checked && !el("settings-api-key").value.trim());
     var retry = el("btn-settings-retry");
@@ -344,10 +357,11 @@ function updateSettingsControls() {
     all("[data-test-model], [data-test-model-nsfw]", el("settings-model-list")).forEach(function (button) {
         button.disabled = operationsBlocked || busy;
     });
-    el("settings-key-state").textContent = secretDirty ? "待确认保存" : missingSavedKey ? "未配置" : "已配置";
+    el("settings-key-state").textContent = secretDirty ? "待确认保存"
+        : settingsKeyOptional() && !state.settings?.api?.api_key_configured ? "本机连接，密钥可选" : missingSavedKey ? "未配置" : "已配置";
     el("settings-save-note").textContent = active
         ? "任务进行中" : busy ? "处理中…" : saveError || (autosaving ? "保存中…"
-            : secretDirty ? "密钥待确认" : state.settingsDirty ? "待保存" : "已保存");
+            : secretDirty ? "密钥待确认" : state.settingsDirty ? "待保存" : "");
 }
 
 function markSettingsDirty(connectionChanged, immediate) {
@@ -379,6 +393,7 @@ function settingsPayload(includeSecret) {
         disabled_ollama_models: state.modelCatalog.ollama.filter(function (item) {
             return !item.enabled;
         }).map(function (item) { return item.name; }),
+        ollama_manual_models: (state.settings.ollama || {}).manual_models || [],
         default_model: el("settings-default-model").value.trim() || currentSettingsProvider() + ":",
         disable_thinking: el("settings-disable-thinking").checked,
         ollama_host: el("settings-ollama-host").value.trim(),
@@ -431,7 +446,7 @@ async function connectSettingsProvider() {
     if (validation) { toast(validation, "error"); return; }
     if (typeof flushSettingsAutosave === "function" && !await flushSettingsAutosave()) return;
     var provider = currentSettingsProvider();
-    if (provider === "api" && !(state.settings.api || {}).api_key_configured) {
+    if (provider === "api" && (el("settings-api-key").value.trim() || !(state.settings.api || {}).api_key_configured)) {
         if (!await saveSettings({ preventDefault: function () {} })) return;
     }
     setSettingsBusy("connecting");
@@ -439,12 +454,19 @@ async function connectSettingsProvider() {
     try {
         var previousDefault = el("settings-default-model").value;
         var result = await API.post("/settings/models/discover", { provider: provider });
+        if (!result.ok || !Array.isArray(result.models) || !result.models.length) {
+            throw new Error(result.warning || "未获取到模型，已保留原目录。请检查地址、密钥或手动添加模型。");
+        }
         var previous = new Map(currentModelCatalog().map(function (item) { return [item.id, item]; }));
         state.modelCatalog[provider] = (result.models || []).map(function (item) {
             var old = previous.get(item.id);
             return modelCatalogEntry(provider, item.name, old ? old.enabled : true, "",
                 item.supported_endpoint_types || (old && old.supported_endpoint_types) || []);
         });
+        if (provider === "api") {
+            var seen = new Set(state.modelCatalog.api.map(function (item) { return item.id; }));
+            previous.forEach(function (item) { if (!seen.has(item.id)) state.modelCatalog.api.push(item); });
+        }
         renderSettingsModelPicker();
         if (currentModelCatalog().some(function (item) { return item.id === previousDefault && item.enabled; })) {
             el("settings-default-model").value = previousDefault;
@@ -453,10 +475,8 @@ async function connectSettingsProvider() {
             el("settings-default-model").value = first ? first.id : "";
         }
         discovered = true;
-        el("settings-connect-note").textContent = result.ok
-            ? "已获取 " + result.models.length + " 个模型"
-            : "模型目录暂不可用";
-        toast(result.ok ? "模型目录已更新" : result.warning || "模型目录读取失败", result.ok ? "success" : "error");
+        el("settings-connect-note").textContent = "已获取 " + result.models.length + " 个模型";
+        toast("模型目录已更新", "success");
     } catch (error) {
         toast(error.message, "error");
         el("settings-connect-note").textContent = "获取失败：" + error.message;
@@ -484,6 +504,9 @@ function addSettingsModel() {
         toast("该模型已在列表中", "error"); return;
     }
     state.modelCatalog[provider].push(item);
+    if (provider === "ollama") {
+        state.settings.ollama.manual_models = (state.settings.ollama.manual_models || []).concat(item.name);
+    }
     el("settings-model-manual").value = "";
     renderSettingsModelPicker();
     if (!el("settings-default-model").value) el("settings-default-model").value = item.id;
@@ -534,11 +557,28 @@ function bindSettingsEvents() {
         if (button) testModelAvailability(button.dataset.testModel);
     });
     el("settings-provider").addEventListener("change", function () {
+        state.profile = this.value === "ollama" ? "local" : "quality_first";
+        if (typeof localStorage !== "undefined") localStorage.setItem("lgt.executionProfile", state.profile);
+        state.primaryModel = "";
+        if (state.review) state.review.retryModel = "";
         el("settings-model-search").value = "";
         renderSettingsModelPicker();
+        el("settings-connect-note").textContent = currentModelCatalog().length
+            ? "已读取 " + currentModelCatalog().length + " 个模型" : "请连接服务或手动添加模型";
         markSettingsDirty(false, true);
     });
-    el("settings-default-model").addEventListener("change", function () { markSettingsDirty(false, true); });
+    el("settings-default-model").addEventListener("change", function () {
+        if (this.value) {
+            state.primaryModel = this.value;
+            if (state.review) state.review.retryModel = "";
+            state.profile = this.value.startsWith("ollama:") ? "local" : "single_model";
+            if (typeof localStorage !== "undefined") {
+                localStorage.setItem("lgt.selectedModel", this.value);
+                localStorage.setItem("lgt.executionProfile", state.profile);
+            }
+        }
+        markSettingsDirty(false, true);
+    });
     ["settings-base-url", "settings-ollama-host"].forEach(function (id) {
         el(id).addEventListener("input", function () {
             markSettingsDirty(true);

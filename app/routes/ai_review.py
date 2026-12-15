@@ -5,7 +5,7 @@ from typing import Any, MutableMapping
 
 from fastapi import APIRouter, HTTPException, Query
 
-from app.schemas import AIReviewActionRequest, AIReviewRequest
+from app.schemas import AIReviewActionRequest, AIReviewRequest, ReviewRetryRequest
 from app.services.ai_review_tasks import (
     AIReviewTask,
     active_ai_review_for_file,
@@ -18,6 +18,7 @@ from app.services.ai_review_tasks import (
     translation_task_is_active,
 )
 from app.services.files import require_mtool_json_file
+from app.services.task_coordinator import default_task_coordinator
 
 
 def create_router(
@@ -26,6 +27,34 @@ def create_router(
     ai_review_tasks: MutableMapping[str, AIReviewTask],
 ) -> APIRouter:
     router = APIRouter()
+
+    @router.post("/api/review/retry")
+    def retry_translations(req: ReviewRetryRequest):
+        _require_ready_file(req.file_path)
+        if translation_task_is_active(translation_tasks, req.file_path) or active_ai_review_for_file(ai_review_tasks, req.file_path):
+            raise HTTPException(status_code=409, detail="请等当前翻译或检查结束后再重试")
+        try:
+            task = start_ai_review_task(
+                ai_review_tasks,
+                file_path=req.file_path,
+                scope=req.scope,
+                rows=req.rows,
+                filter_name=req.filter,
+                query=req.query,
+                search_scope=req.search_scope,
+                review_model=req.model,
+                verifier_model=None,
+                sensitive_model=None,
+                auto_apply=True,
+                auto_retry=False,
+                quick_retry=True,
+                translation_tasks=translation_tasks,
+            )
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail="请先生成翻译结果，再重试失败项") from exc
+        except (RuntimeError, ValueError) as exc:
+            raise HTTPException(status_code=409 if isinstance(exc, RuntimeError) else 400, detail=str(exc)) from exc
+        return task.progress()
 
     @router.post("/api/review/ai/preflight")
     def preflight_ai_review(req: AIReviewRequest):
@@ -116,21 +145,22 @@ def create_router(
     def rollback_ai_review(task_id: str, req: AIReviewActionRequest):
         task = ai_review_tasks.get(task_id)
         file_path = task.file_path if task else req.file_path
+        if os.path.normcase(os.path.abspath(file_path)) != os.path.normcase(os.path.abspath(req.file_path)):
+            raise HTTPException(status_code=409, detail="任务与当前文件不匹配")
         _require_ready_file(file_path)
-        if translation_task_is_active(translation_tasks, file_path):
-            raise HTTPException(status_code=409, detail="Cannot roll back while translation is active")
-        if active_ai_review_for_file(ai_review_tasks, file_path):
-            raise HTTPException(status_code=409, detail="Cannot roll back while AI review is active")
         try:
-            if task:
-                return rollback_ai_review_task(task)
-            from app.services.files import translated_path
-            from app.services.review import invalidate_review_cache
-            from translation.review.ai import rollback_ai_review_session
+            with default_task_coordinator().cleanup_reservation(file_path):
+                if translation_task_is_active(translation_tasks, file_path) or active_ai_review_for_file(ai_review_tasks, file_path):
+                    raise HTTPException(status_code=409, detail="请等当前翻译或检查结束后再撤销")
+                if task:
+                    return rollback_ai_review_task(task)
+                from app.services.files import translated_path
+                from app.services.review import invalidate_review_cache
+                from translation.review.ai import rollback_ai_review_session
 
-            result = rollback_ai_review_session(file_path, task_id, translated_path(file_path))
-            invalidate_review_cache(file_path)
-            return result
+                result = rollback_ai_review_session(file_path, task_id, translated_path(file_path))
+                invalidate_review_cache(file_path)
+                return result
         except (RuntimeError, KeyError) as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
 

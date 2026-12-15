@@ -24,12 +24,14 @@ def backfill_confirmed_terms_to_outputs(
     if not confirmed_terms:
         return 0
 
-    cp = checkpoint.load_checkpoint(file_path)
+    cp = checkpoint.load_checkpoint(file_path, share_model_configuration=True)
     changed = 0
     mappings = glossary_mappings or []
     for entry in cp.get("entries", {}).values():
         original = entry.get("original", "")
         translated = entry.get("translated", "")
+        if checkpoint.manual_review_matches(entry, original):
+            continue
         if entry.get("status") == "preserved" or entry.get("entry_classification") == "composed_multiline":
             continue
         affected = [

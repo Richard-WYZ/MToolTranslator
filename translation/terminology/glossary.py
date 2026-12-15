@@ -6,6 +6,7 @@ import re
 from typing import Any
 
 from translation.pollution import glossary_term_pollution_issues
+from translation.protection.runtime import transform_visible_text, visible_text_ranges
 from translation.terminology.candidate_policy import (
     KATAKANA_NAME_RE,
     GENERIC_PERSON_ROLE_TARGETS,
@@ -128,12 +129,7 @@ class Glossary:
         return True
 
     def lookup(self, text: str) -> str:
-        if not self.terms or not text:
-            return text
-        result = text
-        for src, tgt, _owner, _typ in self.iter_mappings():
-            result = self._term_pattern(src).sub(tgt, result)
-        return result
+        return self.apply_post_translation(text, text)
 
     def iter_mappings(self) -> list[tuple[str, str, str, str]]:
         if self._frozen:
@@ -158,13 +154,22 @@ class Glossary:
         self._mapping_dirty = False
         return self._mapping_cache
 
+    def _visible_mappings(self, text: str) -> list[tuple[str, str, str, str]]:
+        # Most lines contain none of the game's terms. Check cheap substrings
+        # before running boundary regexes or scanning for protected controls.
+        possible = [mapping for mapping in self.iter_mappings() if mapping[0] in text]
+        if not possible:
+            return []
+        visible = "\0".join(text[a:b] for a, b in visible_text_ranges(text))
+        return [mapping for mapping in possible if self.contains_term(visible, mapping[0])]
+
     def find_hits(self, text: str) -> list[dict[str, str]]:
         hits: list[dict[str, str]] = []
         seen: set[tuple[str, str]] = set()
         if not text:
             return hits
-        for src, tgt, owner, typ in self.iter_mappings():
-            if self.contains_term(text, src) and (src, tgt) not in seen:
+        for src, tgt, owner, typ in self._visible_mappings(text):
+            if (src, tgt) not in seen:
                 hits.append({"source": src, "target": tgt, "owner": owner, "type": typ})
                 seen.add((src, tgt))
         return hits
@@ -172,18 +177,32 @@ class Glossary:
     def protect_terms(self, text: str) -> tuple[str, list[tuple[str, str, str]]]:
         if not text:
             return text, []
-        protected = text
+        mappings = self._visible_mappings(text)
+        if not mappings:
+            return text, []
         tokens: list[tuple[str, str, str]] = []
-        for src, tgt, _owner, typ in self.iter_mappings():
-            if not self.contains_term(protected, src):
-                continue
-            token_type = "PERSON" if typ == "person" else "TERM"
-            def replace(match: re.Match[str]) -> str:
-                token = f"__{token_type}_{len(tokens)}__"
-                tokens.append((token, src, tgt))
-                return token
-            protected = self._term_pattern(src).sub(replace, protected)
-        return protected, tokens
+        reserved = set(re.findall(r"__(?:PERSON|TERM)_(\d+)__", text, re.IGNORECASE))
+        next_index = 0
+
+        def protect(visible: str) -> str:
+            for src, tgt, _owner, typ in mappings:
+                if src not in visible:
+                    continue
+                token_type = "PERSON" if typ == "person" else "TERM"
+
+                def replace(_match: re.Match[str]) -> str:
+                    nonlocal next_index
+                    while str(next_index) in reserved:
+                        next_index += 1
+                    token = f"__{token_type}_{next_index}__"
+                    next_index += 1
+                    tokens.append((token, src, tgt))
+                    return token
+
+                visible = self._term_pattern(src).sub(replace, visible)
+            return visible
+
+        return transform_visible_text(text, protect), tokens
 
     @staticmethod
     def _term_pattern(source: str) -> re.Pattern[str]:
@@ -194,12 +213,12 @@ class Glossary:
 
     @classmethod
     def contains_term(cls, text: str, source: str) -> bool:
-        return bool(text and source and cls._term_pattern(source).search(text))
+        return bool(text and source and source in text and cls._term_pattern(source).search(text))
 
     def unresolved_person_hits(self, text: str) -> list[str]:
         return [
             source for source, info in self.candidates.items()
-            if isinstance(info, dict)
+            if source in text and isinstance(info, dict)
             and info.get("status") == "needs_review"
             and "preflight_name_conflict" in (info.get("evidence", []) or [])
             and self.contains_term(text, source)
@@ -220,7 +239,7 @@ class Glossary:
                     rf"<\s*(?:TERM|PERSON)\s*[_\-\s]*{idx}\s*>",
                 ]
                 for pattern in token_patterns:
-                    restored = re.sub(pattern, tgt, restored, flags=re.IGNORECASE)
+                    restored = re.sub(pattern, lambda _match: tgt, restored, flags=re.IGNORECASE)
         return restored
 
     @staticmethod
@@ -263,11 +282,16 @@ class Glossary:
     def apply_post_translation(self, original: str, translated: str) -> str:
         if not original or not translated or not self.terms:
             return translated
-        result = translated
-        for src, tgt, _owner, _typ in self.iter_mappings():
-            if self.contains_term(original, src) and self.contains_term(result, src):
-                result = self._term_pattern(src).sub(tgt, result)
-        return result
+        mappings = [(src, tgt) for src, tgt, _, _ in self._visible_mappings(original) if src in translated]
+        if not mappings:
+            return translated
+
+        def replace(visible: str) -> str:
+            for src, tgt in mappings:
+                visible = self._term_pattern(src).sub(lambda _match: tgt, visible)
+            return visible
+
+        return transform_visible_text(translated, replace)
 
     def auto_extract(self, original: str, translated: str) -> list[dict[str, Any]]:
         confirmed: list[dict[str, Any]] = []
@@ -436,7 +460,8 @@ class Glossary:
         self._mapping_dirty = True
 
     def save(self) -> None:
-        self.export_json(self.file_path)
+        if self.file_path:
+            self.export_json(self.file_path)
 
     def load(self) -> None:
         loaded = read_glossary(self.file_path)
@@ -483,7 +508,7 @@ class Glossary:
     def is_identified_kanji_name(self, text: str) -> bool:
         """Return whether current-file evidence identifies a pure-kanji person name."""
         stripped = (text or "").strip()
-        if not stripped or re.search("[\u3040-\u30ff]", stripped):
+        if not stripped or re.search("[\u3040-\u30ff\uff66-\uff9f]", stripped):
             return False
         info = self.candidates.get(stripped, {}) or {}
         if info.get("status") == "rejected":

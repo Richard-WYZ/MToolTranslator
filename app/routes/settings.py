@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 from typing import Any, MutableMapping
+from collections import ChainMap
 
 from fastapi import APIRouter
+from app.routes.connections import create_router as create_connections_router
 
 from app.schemas import (
     SettingsBenchmarkApplyRequest,
@@ -31,14 +33,17 @@ from app.services.settings import (
 def create_router(*, tasks: MutableMapping[str, Any], ai_review_tasks: MutableMapping[str, Any] | None = None) -> APIRouter:
     router = APIRouter()
 
-    def all_tasks() -> dict[str, Any]:
-        return {**tasks, **(ai_review_tasks or {})}
+    def all_tasks() -> MutableMapping[str, Any]:
+        # Discovery may take seconds. Recheck the live registries before saving.
+        return ChainMap(tasks, ai_review_tasks if ai_review_tasks is not None else {})
 
     def require_benchmark_idle() -> None:
         if benchmark_active():
             from fastapi import HTTPException
 
             raise HTTPException(status_code=409, detail="Wait for the model benchmark to finish")
+
+    router.include_router(create_connections_router(all_tasks, require_benchmark_idle))
 
     @router.get("/api/settings")
     def get_settings():

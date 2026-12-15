@@ -55,7 +55,8 @@ def test_review_search_runs_before_pagination_and_jump_uses_the_same_result(sear
         assert [item["row"] for item in second["items"]] == [59]
         jump = client.get("/api/review/jump", params={**params, "row": 59}).json()
         assert jump["found"] and jump["offset"] == 2
-        assert not client.get("/api/review/jump", params={**params, "row": 40}).json()["found"]
+        excluded = client.get("/api/review/jump", params={**params, "row": 40}).json()
+        assert not excluded["found"] and excluded["all_offset"] == 40
         filtered = client.get("/api/review/list", params={**params, "filter": "advisory"}).json()
         assert filtered["matched_total"] == 1
         assert filtered["items"][0]["row"] == 35
@@ -167,8 +168,15 @@ def test_confirmed_term_backfill_refreshes_search_and_keeps_original_keys(term_f
 def test_ai_filtered_search_limits_model_and_deterministic_work(search_file, monkeypatch):
     items = ai_review_tasks.build_ai_review_items(search_file, scope="filter", filter_name="all", query="特别", search_scope="target")
     assert [item["row"] for item in items] == [35]
-    monkeypatch.setattr(ai_review_tasks, "build_reclassification_records", lambda _: [{"row": 3}, {"row": 35}, {"row": 40}])
+    checked = []
+
+    def reclassify(_path, *, rows):
+        checked.append(list(rows))
+        return [{"row": row} for row in rows if row in {3, 35, 40}]
+
+    monkeypatch.setattr(ai_review_tasks, "build_reclassification_records", reclassify)
     records = ai_review_tasks._scoped_reclassification_records(search_file, scope="filter", rows=None, filter_name="all", query="特别", search_scope="target")
     assert [record["row"] for record in records] == [3, 35]
     selected = ai_review_tasks._scoped_reclassification_records(search_file, scope="selected", rows=[40], filter_name="all", query="特别", search_scope="target")
     assert [record["row"] for record in selected] == [40]
+    assert checked == [[3, 35, 59], [40]]

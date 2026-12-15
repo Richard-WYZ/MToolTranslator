@@ -11,6 +11,7 @@ from translation.classification import (
 _TERMINAL_RETRY_ISSUE_TYPES = {
     "api_quota_exhausted",
     "api_batch_transport_error",
+    "api_batch_response_error",
     "api_content_filter_fallback",
     "api_request_fallback",
 }
@@ -233,6 +234,15 @@ def pack_api_candidate_batches(
     """Pack candidates by text category so fast and quality routes never mix."""
     from translation.batching.candidates import candidate_template_key, reindex_candidates
 
+    # Small imports and sparse recovery jobs often have just one or two
+    # instances of each category. Share the request only for a single JSON
+    # model, retaining each row's own classification, context and validation.
+    combine = (
+        len(candidates) <= batch_size and batch_cfg.get("api_merge_small_batches")
+        and batch_cfg.get("protocol", "json") == "json"
+        and not batch_cfg.get("api_model_routing_enabled")
+        and not batch_cfg.get("api_sensitive_routing_enabled")
+    )
     buckets: dict[tuple[str, bool], list[dict[str, Any]]] = {}
     for candidate in candidates:
         category = candidate_batch_category(candidate, batch_cfg)
@@ -240,7 +250,7 @@ def pack_api_candidate_batches(
             bool(candidate.get("sensitive_adult"))
             or candidate_has_explicit_adult_content(candidate)
         ) if batch_cfg.get("api_sensitive_routing_enabled", False) else False
-        buckets.setdefault((category, sensitive_adult), []).append(dict(
+        buckets.setdefault(("mixed" if combine else category, sensitive_adult), []).append(dict(
             candidate,
             entry_classification=category,
             sensitive_adult=sensitive_adult,

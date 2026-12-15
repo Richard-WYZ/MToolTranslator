@@ -11,8 +11,8 @@ import requests
 
 from translation.config import third_party_api_config
 import translation.usage as token_usage
-from translation.models.transport import connection_scope, request as transport_request
-from translation.models.providers import provider_preset
+from translation.models.transport import ModelConfigurationError, connection_scope, request as transport_request
+from translation.models.providers import allow_keyless_api, normalize_api_base_url, provider_preset
 from translation.models import protocols as protocol_selection
 
 
@@ -65,7 +65,7 @@ OPENCODE_GO_MODELS = sorted(
     | OPENCODE_GO_MESSAGES_MODELS
     | OPENCODE_GO_RESPONSES_MODELS
 )
-KNOWN_ENDPOINT_SUFFIXES = ("/chat/completions", "/messages", "/responses", "/models")
+MAGPIE_APP_ID = "magpie-mtooltranslator"
 SUPPORTED_PROTOCOLS = ("chat_completions", "messages", "responses")
 
 
@@ -122,13 +122,19 @@ def _retry_after_seconds(
     return max(0.0, (target - current).total_seconds())
 
 
-def _raise_for_status_with_body(resp: requests.Response) -> None:
+def _raise_for_status_with_body(resp: requests.Response, *, secret: str = "") -> None:
+    if 300 <= getattr(resp, "status_code", 200) < 400:
+        raise ModelConfigurationError("模型服务返回重定向，请填写最终的 API 服务地址")
     try:
         resp.raise_for_status()
     except requests.HTTPError as exc:
         body = (resp.text or "").strip()
+        if secret:
+            body = body.replace(secret, "[redacted]")
         body = body[:500]
-        message = f"{exc}; response body: {body}" if body else str(exc)
+        message = str(exc).replace(secret, "[redacted]") if secret else str(exc)
+        if body:
+            message += f"; response body: {body}"
         raise APIRequestError(message, response=resp, body=body) from exc
 
 
@@ -142,6 +148,19 @@ def _api_key(cfg: dict[str, Any]) -> str:
     if key:
         return key
     return str(cfg.get("api_key") or "")
+
+
+def _connection_key(cfg: dict[str, Any], base_url: str, *, explicit: bool = False) -> str:
+    preset = str(cfg.get("preset") or "")
+    local = allow_keyless_api(preset, base_url)
+    # Local profiles must not borrow a different provider's environment key.
+    # Explicit discovery also runs before profile activation or persistence.
+    key = str(cfg.get("api_key") or "") if explicit or local else _api_key(cfg)
+    if key.strip():
+        return key.strip()
+    if not local:
+        raise ModelConfigurationError("Third-party API key is not configured")
+    return MAGPIE_APP_ID if preset == "magpie" else ""
 
 
 def _base_url(cfg: dict[str, Any]) -> str:
@@ -187,10 +206,9 @@ def _stored_thinking_mode(model: str) -> str:
 
 def _request_headers(key: str, *, style: str, auth_header: str = "Authorization") -> dict[str, str]:
     """Build provider headers, including the current OpenCode Go session key."""
-    headers = {
-        auth_header: f"Bearer {key}" if auth_header == "Authorization" else key,
-        "Content-Type": "application/json",
-    }
+    headers = {"Content-Type": "application/json"}
+    if key:
+        headers[auth_header] = f"Bearer {key}" if auth_header == "Authorization" else key
     if style == "opencode_go":
         # OpenCode Go requires this header for request routing.  Keep the
         # identifier bounded to one physical request so a failed request
@@ -200,12 +218,7 @@ def _request_headers(key: str, *, style: str, auth_header: str = "Authorization"
 
 
 def _endpoint_url(base_url: str, endpoint: str) -> str:
-    base = base_url.rstrip("/")
-    for suffix in KNOWN_ENDPOINT_SUFFIXES:
-        if base.endswith(suffix):
-            base = base[: -len(suffix)]
-            break
-    return f"{base}/{endpoint.lstrip('/')}"
+    return f"{normalize_api_base_url(base_url)}/{endpoint.lstrip('/')}"
 
 
 def _endpoint_for_model(cfg: dict[str, Any], model: str) -> str:
@@ -345,33 +358,41 @@ def list_models() -> list[dict[str, Any]]:
     return result
 
 
-def discover_models(timeout: int = 30) -> list[dict[str, Any]]:
-    """Fetch the provider model catalog without sending an inference request."""
-    cfg = _api_config()
-    base_url = _base_url(cfg)
-    key = _api_key(cfg)
-    if not base_url:
-        raise RuntimeError("API Base URL is not configured")
-    if not key:
-        raise RuntimeError("API key is not configured")
-    style = _api_style(cfg)
-    if style in ("anthropic", "messages"):
-        headers = {
-            "x-api-key": key,
-            "anthropic-version": str(cfg.get("anthropic_version") or "2023-06-01"),
-        }
+def discover_models(timeout: int = 30, *, config: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+    """Read the model catalog without inference, profile mutation or credential inheritance."""
+    if config is None:
+        cfg = _api_config()
+        base_url, style = _base_url(cfg), _api_style(cfg)
     else:
+        cfg = dict(config)
+        preset = provider_preset(str(cfg.get("preset") or ""))
+        base_url = str(cfg.get("base_url") or preset.get("base_url") or "").strip()
+        style = str(cfg.get("style") or preset.get("style") or "openai").lower()
+    if not base_url:
+        raise ModelConfigurationError("API Base URL is not configured")
+    key = _connection_key(cfg, base_url, explicit=config is not None)
+    headers: dict[str, str] = {}
+    if style in ("anthropic", "messages"):
+        headers["anthropic-version"] = str(cfg.get("anthropic_version") or "2023-06-01")
+        if key:
+            headers["x-api-key"] = key
+    elif key:
         headers = {"Authorization": f"Bearer {key}"}
-    response = transport_request("api", "get",
-        _endpoint_url(base_url, "models"),
-        headers=headers,
-        timeout=(10, timeout),
+    response = transport_request(
+        "api", "get", _endpoint_url(base_url, "models"),
+        headers=headers, timeout=(min(10, timeout), timeout), allow_redirects=False,
     )
-    _raise_for_status_with_body(response)
-    payload = response.json()
-    raw_models = payload.get("data") or payload.get("models") or []
-    if isinstance(raw_models, dict):
+    _raise_for_status_with_body(response, secret=key)
+    try:
+        raw_models = response.json()
+    except ValueError as exc:
+        raise ModelConfigurationError("模型目录返回非 JSON 内容，请检查 API 地址及路径") from exc
+    for _ in range(2):
+        if not isinstance(raw_models, dict):
+            break
         raw_models = raw_models.get("data") or raw_models.get("models") or []
+    if not isinstance(raw_models, list):
+        raise ModelConfigurationError("服务返回的模型目录格式无法识别，可手动填写模型 ID")
     models: list[dict[str, Any]] = []
     seen: set[str] = set()
     for item in raw_models:
@@ -381,7 +402,9 @@ def discover_models(timeout: int = 30) -> list[dict[str, Any]]:
             name = item.get("id") or item.get("name") or item.get("model")
         else:
             name = ""
-        rendered = str(name or "").strip()
+        rendered = name.strip() if isinstance(name, str) else ""
+        if cfg.get("preset") == "gemini":
+            rendered = rendered.removeprefix("models/")
         if rendered and rendered not in seen:
             seen.add(rendered)
             model_info = {"name": rendered, "provider": "api"}
@@ -392,6 +415,51 @@ def discover_models(timeout: int = 30) -> list[dict[str, Any]]:
     if not models:
         raise RuntimeError("Provider returned an empty model catalog")
     return models
+
+
+def _post_inference(
+    cfg: dict[str, Any], model_id: str, url: str, headers: dict[str, str],
+    payload: dict[str, Any], timeout: int, key: str,
+) -> dict[str, Any]:
+    """Record one physical request and keep a configured profile on its selected endpoint."""
+    options = {"allow_redirects": False} if cfg.get("preset") else {}
+    request_started = token_usage.record_request_start("api", model_id)
+    try:
+        resp = transport_request(
+            "api", "post", url, headers=headers, json=payload, timeout=(10, timeout), **options,
+        )
+    finally:
+        token_usage.record_response_received("api", model_id, request_started)
+    _raise_for_status_with_body(resp, secret=key)
+    data = resp.json()
+    if not isinstance(data, dict):
+        raise RuntimeError("模型服务返回格式异常，请检查接口协议")
+    token_usage.record("api", model_id, data.get("usage"))
+    return data
+
+
+def _chat_provider_options(cfg: dict[str, Any], payload: dict[str, Any]) -> None:
+    """Use provider-specific fields only for the preset that documents them."""
+    preset = cfg.get("preset")
+    model = str(payload["model"]).lower()
+    if preset == "moonshot" and model.startswith(("kimi-k2", "kimi-k3")):
+        # Kimi's sampling settings can be fixed by the model and reasoning mode.
+        payload.pop("temperature", None)
+        payload.pop("top_p", None)
+    if not cfg.get("disable_thinking", True):
+        return
+    if preset == "deepseek" or (
+        preset == "zhipu" and model.startswith(("glm-4.5", "glm-4.6", "glm-4.7", "glm-5"))
+    ):
+        payload["thinking"] = {"type": "disabled"}
+    elif preset in {"dashscope", "siliconflow"} and "thinking" not in model:
+        if model.removeprefix("qwen/").startswith(("qwen3", "qwen4", "qwen-plus", "qwen-flash")):
+            payload["enable_thinking"] = False
+    elif preset == "gemini":
+        if model.startswith("gemini-2.5-flash"):
+            payload["reasoning_effort"] = "none"
+        elif model.startswith(("gemini-2.5-pro", "gemini-3", "gemini-4")):
+            payload["reasoning_effort"] = "low"
 
 
 def _openai_translate_once(
@@ -437,20 +505,22 @@ def _openai_translate_once(
         )
     elif cfg.get("preset") == "opendesign_go" and cfg.get("disable_thinking", True):
         payload["reasoning_effort"] = "none"
+    else:
+        _chat_provider_options(cfg, payload)
 
-    request_started = token_usage.record_request_start("api", model_id)
-    try:
-        resp = transport_request("api", "post", url, headers=headers, json=payload, timeout=(10, timeout))
-    finally:
-        token_usage.record_response_received("api", model_id, request_started)
-    _raise_for_status_with_body(resp)
-    data = resp.json()
-    token_usage.record("api", model_id, data.get("usage"))
+    data = _post_inference(cfg, model_id, url, headers, payload, timeout, key)
     choices = data.get("choices") or []
     if not choices:
         raise RuntimeError("Third-party API returned no choices")
     message = choices[0].get("message") or {}
-    content = str(message.get("content") or "").strip()
+    raw = message.get("content")
+    if isinstance(raw, list):
+        content = "".join(
+            str(part.get("text") or "") for part in raw
+            if isinstance(part, dict) and part.get("type") in {"text", "output_text"}
+        ).strip()
+    else:
+        content = raw.strip() if isinstance(raw, str) else ""
     if not content:
         raise RuntimeError("Third-party API returned empty content")
     return content
@@ -499,14 +569,11 @@ def _anthropic_translate_once(
             if key_name in options:
                 payload[key_name] = options[key_name]
 
-    request_started = token_usage.record_request_start("api", model_id)
-    try:
-        resp = transport_request("api", "post", url, headers=headers, json=payload, timeout=(10, timeout))
-    finally:
-        token_usage.record_response_received("api", model_id, request_started)
-    _raise_for_status_with_body(resp)
-    data = resp.json()
-    token_usage.record("api", model_id, data.get("usage"))
+    if cfg.get("preset") == "anthropic_official":
+        # Current Claude models reject non-default sampling parameters.
+        payload.pop("temperature", None)
+        payload.pop("top_p", None)
+    data = _post_inference(cfg, model_id, url, headers, payload, timeout, key)
     blocks = data.get("content") or []
     if isinstance(blocks, str):
         content = blocks.strip()
@@ -556,14 +623,9 @@ def _responses_translate_once(
     elif cfg.get("preset") == "opendesign_go" and cfg.get("disable_thinking", True):
         payload["reasoning"] = {"effort": "none"}
 
-    request_started = token_usage.record_request_start("api", model_id)
-    try:
-        resp = transport_request("api", "post", url, headers=headers, json=payload, timeout=(10, timeout))
-    finally:
-        token_usage.record_response_received("api", model_id, request_started)
-    _raise_for_status_with_body(resp)
-    data = resp.json()
-    token_usage.record("api", model_id, data.get("usage"))
+    if cfg.get("preset") == "openai_official":
+        payload["store"] = False
+    data = _post_inference(cfg, model_id, url, headers, payload, timeout, key)
     content = str(data.get("output_text") or "").strip()
     if not content:
         pieces: list[str] = []
@@ -632,11 +694,9 @@ def translate_once(
 
     cfg = _api_config()
     base_url = _base_url(cfg)
-    key = _api_key(cfg)
     if not base_url:
-        raise RuntimeError("Third-party API base_url is not configured")
-    if not key:
-        raise RuntimeError("Third-party API key is not configured")
+        raise ModelConfigurationError("Third-party API base_url is not configured")
+    key = _connection_key(cfg, base_url)
 
     strict_auto = protocol_selection.automatic_protocols(cfg)
     is_opencode_go = _api_style(cfg) == "opencode_go"
@@ -684,6 +744,18 @@ def translate_once(
                 return output
             except Exception as exc:
                 last_error = exc
+                # Legacy thinking-mode discovery is unrelated to auth,
+                # quota, congestion or transport failures. The scheduler
+                # owns backoff and retry limits for these requests.
+                status = getattr(exc, "status_code", None)
+                if (
+                    status in {401, 402, 403, 408, 409, 425, 429}
+                    or (isinstance(status, int) and status >= 500)
+                    or getattr(exc, "quota_exhausted", False)
+                    or getattr(exc, "content_rejected", False)
+                    or isinstance(exc, (requests.Timeout, requests.ConnectionError, TimeoutError))
+                ):
+                    break
                 if automatic_selection and _should_try_next_protocol(
                     exc, exhaustive_probe=probe_all_protocols, strict=strict_auto
                 ):
@@ -752,6 +824,7 @@ __all__ = [
     "OPENCODE_GO_MODELS",
     "OPENCODE_GO_RESPONSES_MODELS",
     "connection_scope",
+    "discover_models",
     "list_models",
     "model_protocol",
     "translate",

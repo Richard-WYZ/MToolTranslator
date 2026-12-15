@@ -37,6 +37,12 @@ def resolve_json_batch_protocol_for_items(
     looks_like_short_label: Callable[[str], bool],
 ) -> str:
     """Resolve file-level protocol by scanning remaining model-bound JSON items."""
+    # A fixed protocol has no dependency on the file. The window collector
+    # will already run classification and checkpoint checks for every row.
+    if configured_protocol != "auto":
+        return resolve_scanned_batch_protocol(
+            configured_protocol, scanned=0, short_labels=0, total_chars=0,
+        )
     scanned = 0
     short_labels = 0
     total_chars = 0

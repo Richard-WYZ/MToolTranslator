@@ -36,7 +36,9 @@ def finalize_glossary_evidence(
     if confirmed:
         pipeline._apply_confirmed_terms_to_outputs(file_path, confirmed)
     if translated_items is not None:
-        checkpoint.set_glossary_version(file_path, glossary.version())
+        version = glossary.version()
+        if version != pipeline._resume_context.get("glossary_version"):
+            checkpoint.set_glossary_version(file_path, version)
         # UI confirmation can create pending rows during an active run, even
         # when this finalization pass confirms no additional candidates.
         repair_pending_glossary_entries(pipeline, file_path, translated_items)

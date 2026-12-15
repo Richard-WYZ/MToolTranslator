@@ -12,6 +12,8 @@ from translation.batching.candidates import candidate_template_key, reindex_cand
 
 
 RawBatchTranslator = Callable[[str, list[dict[str, Any]], Callable[..., str], dict[str, Any]], dict[int, str]]
+Candidate = dict[str, Any]
+Payload = tuple[str, str, list[dict[str, Any]]]
 
 
 def translate_candidate_batch_raw(
@@ -70,86 +72,89 @@ def translate_candidate_batch_raw(
     }
 
 
+def partition_partial_batch(
+    candidates: list[Candidate], error: BatchTranslationError,
+) -> tuple[list[Candidate], list[Candidate]]:
+    """Keep only unambiguous, nonempty results. Never drop an unreported ID."""
+    accepted, pending = [], []
+    for candidate in candidates:
+        index = candidate["i"]
+        translated = error.partial_results.get(index)
+        if index not in error.retry_indexes and isinstance(translated, str) and translated.strip():
+            accepted.append(candidate)
+        else:
+            pending.append(candidate)
+    return accepted, pending
+
+
+def recovery_groups(pending: list[Candidate], original_count: int) -> list[list[Candidate]]:
+    """Shrink large truncated tails, avoiding repeated near-full resends."""
+    if len(pending) > 1 and len(pending) > original_count // 2:
+        mid = len(pending) // 2
+        return [pending[:mid], pending[mid:]]
+    return [pending] if pending else []
+
+
+def transport_failure_payloads(
+    candidates: list[Candidate], error: Exception,
+) -> dict[int, Payload]:
+    issue_type = (
+        "api_quota_exhausted"
+        if getattr(error, "quota_exhausted", False)
+        else "api_batch_transport_error"
+    )
+    return {
+        candidate["idx"]: (
+            candidate["source"], "review_required",
+            [{"type": issue_type, "message": str(error)}],
+        )
+        for candidate in candidates
+    }
+
+
 def translate_candidates_with_split(
-    candidates: list[dict[str, Any]],
+    candidates: list[Candidate],
     *,
     batch_options: dict[str, Any],
     batch_protocol: str,
     model: str | None,
-    translate_raw: Callable[[list[dict[str, Any]], dict[str, Any], str, str | None], dict[int, str]],
-    finish_candidate: Callable[[dict[str, Any], str], tuple[str, str, list[dict[str, Any]]]],
-    fallback_candidate: Callable[[dict[str, Any], Exception], dict[int, tuple[str, str, list[dict[str, Any]]]]],
-) -> dict[int, tuple[str, str, list[dict[str, Any]]]]:
-    """Translate candidates, recursively splitting failed batches before single fallback."""
-    candidates = reindex_candidates(candidates)
-    try:
-        batch_result = translate_raw(candidates, batch_options, batch_protocol, model)
-        return {
-            candidate["idx"]: finish_candidate(candidate, batch_result[candidate["i"]])
-            for candidate in candidates
-        }
-    except BatchTranslationError as exc:
-        return _split_or_fallback(
-            candidates,
-            batch_options=batch_options,
-            batch_protocol=batch_protocol,
-            model=model,
-            translate_raw=translate_raw,
-            finish_candidate=finish_candidate,
-            fallback_candidate=fallback_candidate,
-            exc=exc,
-        )
-    except Exception as exc:
-        return _split_or_fallback(
-            candidates,
-            batch_options=batch_options,
-            batch_protocol=batch_protocol,
-            model=model,
-            translate_raw=translate_raw,
-            finish_candidate=finish_candidate,
-            fallback_candidate=fallback_candidate,
-            exc=exc,
-        )
-
-
-def _split_or_fallback(
-    candidates: list[dict[str, Any]],
-    *,
-    batch_options: dict[str, Any],
-    batch_protocol: str,
-    model: str | None,
-    translate_raw: Callable[[list[dict[str, Any]], dict[str, Any], str, str | None], dict[int, str]],
-    finish_candidate: Callable[[dict[str, Any], str], tuple[str, str, list[dict[str, Any]]]],
-    fallback_candidate: Callable[[dict[str, Any], Exception], dict[int, tuple[str, str, list[dict[str, Any]]]]],
-    exc: Exception,
-) -> dict[int, tuple[str, str, list[dict[str, Any]]]]:
-    if len(candidates) <= 1:
-        return fallback_candidate(candidates[0], exc)
-
-    mid = len(candidates) // 2
-    translated: dict[int, tuple[str, str, list[dict[str, Any]]]] = {}
-    translated.update(
-        translate_candidates_with_split(
-            candidates[:mid],
-            batch_options=batch_options,
-            batch_protocol=batch_protocol,
-            model=model,
-            translate_raw=translate_raw,
-            finish_candidate=finish_candidate,
-            fallback_candidate=fallback_candidate,
-        )
-    )
-    translated.update(
-        translate_candidates_with_split(
-            candidates[mid:],
-            batch_options=batch_options,
-            batch_protocol=batch_protocol,
-            model=model,
-            translate_raw=translate_raw,
-            finish_candidate=finish_candidate,
-            fallback_candidate=fallback_candidate,
-        )
-    )
+    translate_raw: Callable[[list[Candidate], dict[str, Any], str, str | None], dict[int, str]],
+    finish_candidate: Callable[[Candidate, str], Payload],
+    fallback_candidate: Callable[[Candidate, Exception], dict[int, Payload]],
+    check_stop: Callable[[], None] | None = None,
+) -> dict[int, Payload]:
+    """Keep aligned JSON results and subdivide only unresolved records."""
+    translated: dict[int, Payload] = {}
+    pending = [candidates] if candidates else []
+    while pending:
+        if check_stop:
+            check_stop()
+        batch = reindex_candidates(pending.pop())
+        try:
+            raw = translate_raw(batch, batch_options, batch_protocol, model)
+        except Exception as exc:
+            if isinstance(exc, BatchTranslationError) and exc.partial_results:
+                accepted, unresolved = partition_partial_batch(batch, exc)
+                if accepted:
+                    for candidate in accepted:
+                        translated[candidate["idx"]] = finish_candidate(
+                            candidate, exc.partial_results[candidate["i"]],
+                        )
+                    pending.extend(reversed(recovery_groups(unresolved, len(batch))))
+                    continue
+            # Reducing the batch cannot restore a lost connection, account
+            # quota or invalid credentials. Do not multiply physical requests.
+            if isinstance(exc, OSError) or isinstance(exc.__cause__, OSError) or hasattr(exc, "retryable"):
+                translated.update(transport_failure_payloads(batch, exc))
+                continue
+            if len(batch) == 1:
+                translated.update(fallback_candidate(batch[0], exc))
+            else:
+                mid = len(batch) // 2
+                pending.extend((batch[mid:], batch[:mid]))
+            continue
+        for candidate in batch:
+            translated[candidate["idx"]] = finish_candidate(candidate, raw[candidate["i"]])
     return translated
 
 

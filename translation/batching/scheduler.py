@@ -4,14 +4,15 @@ from contextvars import copy_context
 
 import time
 import heapq
+import threading
 from concurrent.futures import (
     FIRST_COMPLETED,
     Future,
     ThreadPoolExecutor,
-    as_completed,
     wait,
 )
 from dataclasses import dataclass, field
+from functools import cached_property
 from typing import Any, Callable, Iterable
 
 from translation.batching.payloads import BatchTranslationError
@@ -25,6 +26,11 @@ class BatchJob:
     model: str | None = None
     options: dict[str, Any] | None = None
     priority: int = 10
+    retry_limit: int | None = None
+
+    @cached_property
+    def character_cost(self) -> int:
+        return _job_character_cost(self)
 
 
 @dataclass(frozen=True)
@@ -144,7 +150,7 @@ class ModelAdmissionPolicy:
         state = self._state(job)
         if state.active >= state.window:
             return False
-        projected_chars = state.active_chars + _job_character_cost(job)
+        projected_chars = state.active_chars + job.character_cost
         return (
             state.active == 0
             or projected_chars <= state.maximum_inflight_chars
@@ -153,7 +159,7 @@ class ModelAdmissionPolicy:
     def submitted(self, job: BatchJob) -> None:
         state = self._state(job)
         state.active += 1
-        state.active_chars += _job_character_cost(job)
+        state.active_chars += job.character_cost
         state.peak_active = max(state.peak_active, state.active)
         state.peak_active_chars = max(
             state.peak_active_chars,
@@ -165,7 +171,7 @@ class ModelAdmissionPolicy:
         state.active = max(0, state.active - 1)
         state.active_chars = max(
             0,
-            state.active_chars - _job_character_cost(job),
+            state.active_chars - job.character_cost,
         )
         state.completions += 1
         if result.attempts > 1:
@@ -251,13 +257,36 @@ def _job_character_cost(job: BatchJob) -> int:
         ))
         for candidate in job.candidates
     )
-    context_chars = sum(
-        len(str(context.get("text", "")))
+    # JSON requests reference a shared context dictionary. Repeated neighbors
+    # count once against the in-flight budget, just as they do on the wire.
+    contexts = {
+        str(context.get("text", ""))
         for candidate in job.candidates
         for context in candidate.get("contexts", []) or []
         if isinstance(context, dict)
-    )
-    return max(1, candidate_chars + context_chars)
+    }
+    return max(1, candidate_chars + sum(map(len, contexts)))
+
+
+@dataclass
+class _RunFailures:
+    """Stop sending billed requests to an exhausted model for this run only."""
+
+    errors: dict[str | None, Exception] = field(default_factory=dict)
+    lock: threading.Lock = field(default_factory=threading.Lock)
+
+    def remember(self, job: BatchJob, error: Exception) -> None:
+        if (
+            getattr(error, "quota_exhausted", False)
+            or getattr(error, "configuration_error", False)
+            or getattr(error, "status_code", None) in (401, 402)
+        ):
+            with self.lock:
+                self.errors.setdefault(job.model, error)
+
+    def get(self, job: BatchJob) -> Exception | None:
+        with self.lock:
+            return self.errors.get(job.model)
 
 
 def run_concurrent_batches(
@@ -270,25 +299,32 @@ def run_concurrent_batches(
     check_stop: StopCallable | None = None,
 ) -> Iterable[BatchResult]:
     """Run independent model batch requests concurrently."""
-    queued = list(jobs)
-    if not queued:
-        return []
-    workers = max(1, min(int(worker_count), len(queued)))
+    queued = iter(jobs)
+    workers = max(1, int(worker_count))
     retries = max(0, int(max_retries))
     backoff = retry_backoff_seconds or [2.0, 5.0, 15.0]
+    failures = _RunFailures()
 
     with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="api-batch") as executor:
-        future_map: dict[Future[BatchResult], str] = {}
-        for job in queued:
-            if check_stop:
-                check_stop()
-            future = executor.submit(copy_context().run, _run_with_retries, job, translate_job, retries, backoff, check_stop)
-            future_map[future] = job.batch_id
-
-        for future in as_completed(future_map):
-            if check_stop:
-                check_stop()
-            yield future.result()
+        active: set[Future[BatchResult]] = set()
+        while True:
+            while len(active) < workers:
+                job = next(queued, None)
+                if job is None:
+                    break
+                if check_stop:
+                    check_stop()
+                active.add(executor.submit(
+                    copy_context().run, _run_with_retries, job, translate_job,
+                    retries, backoff, check_stop, failures,
+                ))
+            if not active:
+                return
+            done, active = wait(active, return_when=FIRST_COMPLETED)
+            for future in done:
+                if check_stop:
+                    check_stop()
+                yield future.result()
 
 
 def run_dynamic_batches(
@@ -308,16 +344,24 @@ def run_dynamic_batches(
     workers = max(1, int(worker_count))
     if admission_policy is not None:
         workers = max(workers, admission_policy.executor_capacity())
-    ready: list[tuple[int, int, BatchJob]] = []
+    # A throttled model may have thousands of queued jobs. Keep separate
+    # heaps so a full concurrency window skips the entire model in O(1).
+    ready: dict[str, list[tuple[int, int, BatchJob]]] = {}
+    smallest_cost: dict[str, int] = {}
     sequence = 0
     known_ids: set[str] = set()
+    failures = _RunFailures()
 
     def enqueue(job: BatchJob) -> None:
         nonlocal sequence
         if job.batch_id in known_ids:
             raise ValueError(f"duplicate dynamic batch id: {job.batch_id}")
         known_ids.add(job.batch_id)
-        heapq.heappush(ready, (int(job.priority), sequence, job))
+        key = admission_policy._model_key(job) if admission_policy else ""
+        heapq.heappush(ready.setdefault(key, []), (int(job.priority), sequence, job))
+        if admission_policy:
+            cost = job.character_cost
+            smallest_cost[key] = min(smallest_cost.get(key, cost), cost)
         sequence += 1
 
     for initial_job in initial_jobs:
@@ -328,20 +372,36 @@ def run_dynamic_batches(
     completed: list[BatchResult] = []
 
     def pop_admissible() -> BatchJob | None:
-        if not ready:
+        selected: tuple[int, int, BatchJob] | None = None
+        selected_key = ""
+        for key, queue in ready.items():
+            if admission_policy:
+                state = admission_policy._state(queue[0][2])
+                if state.active >= state.window or (
+                    state.active and state.active_chars + smallest_cost[key] > state.maximum_inflight_chars
+                ):
+                    continue
+            held: list[tuple[int, int, BatchJob]] = []
+            while queue and (selected is None or queue[0] < selected):
+                item = heapq.heappop(queue)
+                if admission_policy is None or admission_policy.can_submit(item[2]):
+                    if selected is not None:
+                        heapq.heappush(ready[selected_key], selected)
+                    selected, selected_key = item, key
+                    break
+                held.append(item)
+            if held and not queue and selected_key != key:
+                # A previous smallest job may have completed. Refresh the
+                # lower bound when a scan found no admissible job at all.
+                smallest_cost[key] = min(item[2].character_cost for item in held)
+            for item in held:
+                heapq.heappush(queue, item)
+        if selected is None:
             return None
-        held: list[tuple[int, int, BatchJob]] = []
-        selected: BatchJob | None = None
-        while ready:
-            item = heapq.heappop(ready)
-            job = item[2]
-            if admission_policy is None or admission_policy.can_submit(job):
-                selected = job
-                break
-            held.append(item)
-        for item in held:
-            heapq.heappush(ready, item)
-        return selected
+        if not ready[selected_key]:
+            del ready[selected_key]
+            smallest_cost.pop(selected_key, None)
+        return selected[2]
 
     with ThreadPoolExecutor(
         max_workers=workers,
@@ -365,6 +425,7 @@ def run_dynamic_batches(
                     retries,
                     backoff,
                     check_stop,
+                    failures,
                 )
                 future_map[future] = job
             if not future_map:
@@ -409,21 +470,28 @@ def _run_with_retries(
     max_retries: int,
     retry_backoff_seconds: list[float],
     check_stop: StopCallable | None,
+    failures: _RunFailures,
 ) -> BatchResult:
     start = time.perf_counter()
+    if job.retry_limit is not None:
+        max_retries = max(0, min(max_retries, job.retry_limit))
     attempts = 0
     last_error: Exception | None = None
     for attempt in range(max_retries + 1):
+        if check_stop:
+            check_stop()
+        blocked = failures.get(job)
+        if blocked is not None:
+            return BatchResult(job.batch_id, {}, blocked, attempts, time.perf_counter() - start)
         attempts = attempt + 1
         try:
-            if check_stop:
-                check_stop()
             translations = translate_job(job)
             elapsed = time.perf_counter() - start
             return BatchResult(job.batch_id, translations, None, attempts, elapsed)
         except Exception as exc:
             last_error = exc
-            if isinstance(exc, BatchTranslationError) or getattr(exc, "retryable", True) is False:
+            failures.remember(job, exc)
+            if isinstance(exc, BatchTranslationError) or getattr(exc, "retryable", True) is False or failures.get(job):
                 break
             if attempt >= max_retries:
                 break
@@ -431,8 +499,14 @@ def _run_with_retries(
             retry_after = getattr(exc, "retry_after_seconds", None)
             if retry_after is not None:
                 delay = max(float(delay), max(0.0, float(retry_after)))
-            if delay > 0:
-                time.sleep(delay)
+            # Preserve the provider's full delay while remaining responsive
+            # to cancellation, even on long Retry-After values.
+            while delay > 0:
+                interval = min(delay, 0.25) if check_stop else delay
+                time.sleep(interval)
+                delay -= interval
+                if check_stop:
+                    check_stop()
     elapsed = time.perf_counter() - start
     return BatchResult(job.batch_id, {}, last_error, attempts, elapsed)
 

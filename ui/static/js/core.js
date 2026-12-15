@@ -18,7 +18,9 @@ var API = {
         }
         if (!response.ok) {
             var payload = await response.json().catch(function () { return {}; });
-            throw new Error(payload.detail || ("请求失败（HTTP " + response.status + "）"));
+            var detail = payload.detail;
+            if (Array.isArray(detail)) detail = detail.map(function (item) { return item.msg; }).join("，");
+            throw new Error(detail || ("请求失败（HTTP " + response.status + "）"));
         }
         return response.json();
     },
@@ -42,13 +44,7 @@ var API = {
     },
 };
 
-var PAGE_META = {
-    translate: ["TRANSLATION WORKSPACE", "翻译任务"],
-    review: ["TRANSLATION EDITOR", "原文与译文"],
-    glossary: ["DYNAMIC TERMINOLOGY", "术语库"],
-    history: ["PROJECTS", "项目历史"],
-    settings: ["RUNTIME CONFIGURATION", "设置"],
-};
+var PAGE_META = { translate: "翻译任务", review: "原文与译文", glossary: "术语库", history: "项目历史", settings: "设置" };
 
 var state = {
     page: "translate",
@@ -62,6 +58,8 @@ var state = {
     sessionId: "",
     totalRows: 0,
     preview: null,
+    inspectingFile: false,
+    reviewOnly: false,
     profile: "quality_first",
     preflight: null,
     taskId: "",
@@ -82,30 +80,7 @@ var state = {
         deletingPaths: new Set(),
         candidatePaths: new Set(),
     },
-    review: {
-        stats: null,
-        filter: "all",
-        query: "",
-        searchScope: "both",
-        offset: 0,
-        limit: 30,
-        total: 0,
-        items: [],
-        selectedRow: null,
-        selectedRows: new Set(),
-        selectedItems: new Map(),
-        selectionFilePath: "",
-        loadRequestId: 0,
-        listRequestId: 0,
-        listController: null,
-        aiTaskId: "",
-        aiTaskStatus: "idle",
-        aiPollingTimer: null,
-        aiPollingGeneration: 0,
-        aiProgress: null,
-        actionBusy: "",
-        actionBusyButton: "",
-    },
+    review: initialReviewState(),
     glossary: {
         payload: { terms: {}, candidates: {} },
         filter: "all",
@@ -121,6 +96,27 @@ var state = {
     modelBenchmark: { status: "idle", result: null, applied: null },
     benchmarkPollingTimer: null,
 };
+
+function initialReviewState(previous) {
+    return {
+        stats: null, filter: "all", query: "", searchScope: "both",
+        offset: 0, limit: 30, total: 0, retryTotal: 0, items: [], selectedRow: null,
+        selectedRows: new Set(), selectedItems: new Map(), selectionFilePath: "",
+        loadRequestId: previous ? previous.loadRequestId + 1 : 0,
+        listRequestId: previous ? previous.listRequestId + 1 : 0, listController: null,
+        aiTaskId: "", aiTaskStatus: "idle", aiPollingTimer: null,
+        aiPollingGeneration: previous ? previous.aiPollingGeneration + 1 : 0,
+        aiProgress: null, actionBusy: "", actionBusyButton: "",
+    };
+}
+
+function updatePageContext() {
+    var label = state.page === "translate" ? "日语 → 简体中文"
+        : ["review", "glossary"].includes(state.page) ? state.projectName || state.fileName : "";
+    el("page-context").textContent = label;
+    el("page-context").title = label;
+    el("page-context").hidden = !label;
+}
 
 function el(id) { return document.getElementById(id); }
 function all(selector, root) { return Array.from((root || document).querySelectorAll(selector)); }
@@ -163,30 +159,39 @@ function activeFilePath() {
     return state.sourceFilePath || state.filePath;
 }
 function toast(message, type) {
+    var region = el("toast-region");
+    // Success messages quickly supersede one another during repeated edits.
+    if (type === "success") region.querySelectorAll(".toast.success").forEach(function (item) { item.remove(); });
     var node = document.createElement("div");
     node.className = "toast " + (type || "");
     node.textContent = message;
-    el("toast-region").appendChild(node);
-    setTimeout(function () { node.remove(); }, 4200);
+    region.appendChild(node);
+    setTimeout(function () { node.remove(); }, type === "success" ? 2400 : 4200);
 }
 
 function navigate(page) {
-    if (!PAGE_META[page]) page = "translate";
+    if (!Object.hasOwn(PAGE_META, page)) page = "translate";
     if (location.hash !== "#" + page) location.hash = page;
     showPage(page);
 }
 
 function showPage(page) {
-    if (!PAGE_META[page]) page = "translate";
+    if (!Object.hasOwn(PAGE_META, page)) page = "translate";
     if (state.page === "glossary" && page !== "glossary" && typeof confirmGlossaryLeave === "function") {
         if (!confirmGlossaryLeave()) { location.hash = "#glossary"; return; }
         closeGlossaryDetail(true);
     }
     state.page = page;
     all(".page").forEach(function (node) { node.classList.toggle("active", node.id === "page-" + page); });
-    all(".nav-list a").forEach(function (node) { node.classList.toggle("active", node.dataset.page === page); });
-    el("page-eyebrow").textContent = PAGE_META[page][0];
-    el("page-title").textContent = PAGE_META[page][1];
+    all(".nav-list a").forEach(function (node) {
+        var current = node.dataset.page === page;
+        node.classList.toggle("active", current);
+        if (current) node.setAttribute("aria-current", "page");
+        else node.removeAttribute("aria-current");
+    });
+    document.querySelector(".main").dataset.page = page;
+    el("page-title").textContent = PAGE_META[page];
+    updatePageContext();
     if (page === "review") loadReview();
     if (page === "glossary") loadGlossary();
     if (page === "history") loadHistory();

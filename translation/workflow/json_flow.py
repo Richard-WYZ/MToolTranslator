@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from copy import deepcopy
 from typing import Any, Callable, TYPE_CHECKING
 
 import translation.checkpoint as checkpoint
@@ -53,7 +52,9 @@ def translate_json_workflow(
     progress_callback: ProgressCallback | None,
 ) -> list[tuple[Any, Any]]:
     items = load_json_items(file_path)
-    translated_items = deepcopy(items)
+    # The parser returns immutable string pairs. Each translated row replaces
+    # a pair in this list, so copying the full object graph adds no isolation.
+    translated_items = list(items)
     mtool = pipeline._is_mtool_json(items)
     total_targets = (
         len(items)
@@ -161,7 +162,7 @@ def translate_json_workflow(
         "glossary_version": glossary_version,
         "model_configuration": resume_model_configuration,
     }
-    checkpoint.init_checkpoint(
+    initialized = checkpoint.init_checkpoint(
         file_path,
         total=total_targets,
         task_id=pipeline.task_id,
@@ -173,15 +174,22 @@ def translate_json_workflow(
         translation_direction="ja-Hans",
         prompt_version=prompt_version,
         glossary_version=glossary_version,
+        share_model_configuration=True,
     )
-    completed = checkpoint.load_progress(file_path)
+    # The initialized snapshot already includes the replayed progress journal.
+    # MTool stores one translated value at column 0 for each source key.
+    completed = {
+        (idx, 0): entry for idx in range(len(items))
+        if isinstance(entry := initialized["entries"].get(f"{idx}_0"), dict)
+    } if initialized["entries"] else {}
+    del initialized
     target_path = output_path or pipeline._default_output_path(file_path)
     api_parallel = pipeline._uses_api_parallel_batches(batch_cfg)
     pipeline._writer = TranslationWriter(
         "json",
         translated_items,
         target_path,
-        json_every=5,
+        json_every=max(5, min(1000, len(items) // 100)),
         periodic_enabled=(
             not api_parallel
             or bool(batch_cfg.get("api_live_output_snapshots_enabled", False))
@@ -209,7 +217,9 @@ def translate_json_workflow(
         for idx, (key, value) in enumerate(translated_items):
             pipeline._check_control_flags()
             source_text = pipeline._json_source_text(key, value, mtool)
-            if not source_text.strip():
+            cp_entry = completed.get((idx, 0))
+            manual = checkpoint.manual_review_matches(cp_entry, source_text)
+            if not manual and not source_text.strip():
                 if mtool:
                     translated_items[idx] = (key, source_text)
                     pipeline._save_or_buffer_progress(
@@ -248,10 +258,9 @@ def translate_json_workflow(
                     )
                 continue
 
-            cp_entry = completed.get((idx, 0))
-            if pipeline._is_resumable_checkpoint_entry(cp_entry, source_text):
+            if manual or pipeline._is_resumable_checkpoint_entry(cp_entry, source_text):
                 translated = cp_entry.get("translated", source_text)
-                deterministic = pipeline._deterministic_translation(source_text)
+                deterministic = "" if manual else pipeline._deterministic_translation(source_text)
                 if (
                     not pipeline._uses_custom_translate_cell()
                     and deterministic
@@ -344,8 +353,10 @@ def translate_json_workflow(
             if freeze_glossary:
                 pipeline.glossary.thaw()
             finalize_glossary_evidence(pipeline, file_path, {}, translated_items)
-            checkpoint.set_glossary_version(file_path, pipeline.glossary.version(), update_entries=True)
-            pipeline._update_token_usage(file_path)
+            checkpoint.set_glossary_version(
+                file_path, pipeline.glossary.version(), update_entries=True,
+                token_usage=pipeline._update_token_usage(),
+            )
         finally:
             if pipeline._writer:
                 pipeline._writer.stop()

@@ -3,6 +3,14 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
+from translation.protection.layout import split_message_wrapper
+from translation.protection.runtime import (
+    ANGLE_FRAGMENT_RE,
+    VARIABLE_RE,
+    is_runtime_angle_block,
+    is_runtime_angle_fragment,
+)
+
 
 EXPLICIT_ENGLISH_REFUSAL_MARKERS = (
     "i can't assist",
@@ -33,9 +41,9 @@ EXPLICIT_ENGLISH_REFUSAL_MARKERS = (
 # are removed before the final output is accepted.
 JAPANESE_KANA_RE = re.compile(
     r"[\u3041-\u3098\u309d-\u309f"
-    r"\u30a1-\u30fa\u30fd-\u30ff]"
+    r"\u30a1-\u30fa\u30fd-\u30ff\uff66-\uff6f\uff71-\uff9d]"
 )
-SMALL_TSU_RE = re.compile(r"[\u3063\u30c3]+")
+SMALL_TSU_RE = re.compile(r"[\u3063\u30c3\uff6f]+")
 PRESERVED_NAME_READING_RE = re.compile(
     r"[\u3400-\u4dbf\u4e00-\u9fff]{1,16}[（(]"
     r"[\u3041-\u309f\u30a1-\u30fa\u30fd-\u30ff]{1,24}[)）]"
@@ -95,14 +103,26 @@ class ModelOutputAssessment:
         return issue
 
 
-def has_japanese(text: str, original: str = "") -> bool:
+def _kana_candidate(text: str, original: str) -> str:
+    """Remove source-authorized syntax before normalizing visible kana."""
     candidate = str(text or "")
-    if original:
-        source_readings = set(PRESERVED_NAME_READING_RE.findall(str(original)))
-        for reading in source_readings:
-            if reading in candidate:
-                candidate = candidate.replace(reading, "", str(original).count(reading))
-    return bool(JAPANESE_KANA_RE.search(candidate))
+    if not original or not JAPANESE_KANA_RE.search(candidate):
+        return candidate
+    wrapper = split_message_wrapper(original)
+    if wrapper and candidate.startswith(wrapper[0]):
+        candidate = candidate[len(wrapper[0]):]
+    for tag in ANGLE_FRAGMENT_RE.findall(original):
+        if is_runtime_angle_fragment(tag):
+            candidate = candidate.replace(tag, "", 1)
+    for variable in VARIABLE_RE.findall(original):
+        candidate = candidate.replace(variable, "", 1)
+    for reading in PRESERVED_NAME_READING_RE.findall(original):
+        candidate = candidate.replace(reading, "", 1)
+    return candidate
+
+
+def has_japanese(text: str, original: str = "") -> bool:
+    return bool(JAPANESE_KANA_RE.search(_kana_candidate(text, original)))
 
 
 def assess_model_output(text: str, original: str = "") -> ModelOutputAssessment:
@@ -129,30 +149,10 @@ def assess_model_output(text: str, original: str = "") -> ModelOutputAssessment:
     # Small tsu can be removed deterministically when a model has otherwise
     # localized the text. Do not reject that repairable raw response before
     # restoration and source-conditioned output normalization run.
-    from translation.protection.runtime import is_runtime_angle_block
-
     if text == original and is_runtime_angle_block(original):
         return ModelOutputAssessment()
-    japanese_candidate = SMALL_TSU_RE.sub("", stripped)
-    if original:
-        from collections import Counter
-        from translation.protection.runtime import ANGLE_FRAGMENT_RE, is_runtime_angle_fragment
-
-        source_tags = Counter(
-            match.group(0)
-            for match in ANGLE_FRAGMENT_RE.finditer(original)
-            if is_runtime_angle_fragment(match.group(0))
-        )
-
-        def strip_source_tag(match: re.Match[str]) -> str:
-            tag = match.group(0)
-            if source_tags[tag]:
-                source_tags[tag] -= 1
-                return ""
-            return tag
-
-        japanese_candidate = ANGLE_FRAGMENT_RE.sub(strip_source_tag, japanese_candidate)
-    if has_japanese(japanese_candidate, original=original):
+    japanese_candidate = SMALL_TSU_RE.sub("", _kana_candidate(text, original))
+    if JAPANESE_KANA_RE.search(japanese_candidate):
         return ModelOutputAssessment(
             issue_type="untranslated_japanese",
             severity="hard",

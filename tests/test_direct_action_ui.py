@@ -45,7 +45,11 @@ const context = {
                 affected_count: 0, offset: 0, limit: 10, items: []};
         },
         delete: async url => {deletes.push(url); if (failDelete) throw new Error("delete failed"); return {ok: true};},
-        post: async (url, payload) => {posts.push({url, payload}); return {restored: 1, skipped: 0, updated_cells: 1};},
+        post: async (url, payload) => {
+            posts.push({url, payload});
+            if (failDelete && url.endsWith("/trash")) throw new Error("delete failed");
+            return {restored: 1, skipped: 0, updated_cells: 1};
+        },
     },
 };
 vm.createContext(context);
@@ -81,18 +85,30 @@ assert.equal(deletes.length, 1);
 context.state.glossary.detailBusy = false;
 failDelete = true;
 await context.deleteHistory(file);
-assert.equal(deletes.length, 2);
+assert.equal(posts.at(-1).url, "/history/session/trash");
+assert.equal(deletes.length, 1, "Project removal must be reversible");
 assert.equal(resets, 0, "A failed history deletion must preserve the current workspace");
 assert.equal(context.state.history.deletingPaths.size, 0);
 assert.ok(errors.includes("delete failed"));
 failDelete = false;
 active = true;
 await context.deleteHistory(file);
-assert.equal(deletes.length, 2, "The running project must remain protected");
+assert.equal(posts.length, 1, "The running project must remain protected");
 active = false;
+allowFlush = false;
 await context.deleteHistory(file);
-assert.equal(deletes.length, 3);
+assert.equal(posts.length, 1, "Retain the active project when its draft cannot be saved");
+allowFlush = true;
+await context.deleteHistory(file);
+assert.equal(posts.length, 2);
+assert.equal(posts[1].url, "/history/session/trash");
 assert.equal(resets, 1);
+assert.equal(nodes["btn-history-undo"].hidden, false);
+context.state.history.trashed = [{file_path: "fixture.json"}];
+await context.changeHistoryState("fixture.json", "restore");
+assert.equal(posts.at(-1).url, "/history/session/restore");
+assert.equal(nodes["btn-history-undo"].hidden, true);
+assert.equal(deletes.length, 1, "Restoring must never call the purge route");
 ''')
 
 

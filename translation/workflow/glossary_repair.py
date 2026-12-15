@@ -85,7 +85,7 @@ def repair_pending_glossary_entries(
 ) -> int:
     """Retranslate affected leaves with the new glossary, preserving failed rows."""
     pending = [
-        entry for entry in checkpoint.load_progress(file_path).values()
+        entry for entry in checkpoint.load_progress(file_path, share_model_configuration=True).values()
         if isinstance(entry, dict) and entry.get("glossary_pending_sources")
     ]
     if not pending:
@@ -172,7 +172,7 @@ def repair_pending_glossary_entries(
         if row < 0 or row >= len(translated_items):
             continue
         source = str(entry.get("original", ""))
-        if str(translated_items[row][0]) != source:
+        if str(translated_items[row][0]) != source or checkpoint.manual_review_matches(entry, source):
             continue
         candidate = prepare_model_candidate(
             batch_i=len(candidates), idx=row, source=source, glossary=pipeline.glossary,

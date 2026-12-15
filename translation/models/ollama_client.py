@@ -1,8 +1,11 @@
-import requests
 import time
+from typing import Any
+
+import requests
+
 from translation.config import ollama_host, system_prompts, think_setting
 import translation.usage as token_usage
-from translation.models.transport import connection_scope, request as transport_request
+from translation.models.transport import ModelConfigurationError, connection_scope, request as transport_request
 from translation.models.catalog_cache import CatalogCache
 
 
@@ -25,16 +28,37 @@ def list_models(*, refresh=False):
     return _MODEL_CATALOG.get(host, lambda: _discover_models(host), refresh=refresh)
 
 
+def discover_models(host: str, timeout: int = 6) -> list[dict[str, Any]]:
+    """Inspect a proposed Ollama server without switching hosts or updating the runtime cache."""
+    return _fetch_models(host, timeout=(min(3, timeout), timeout))
+
+
 def _discover_models(host=None):
-    host = host or _host()
-    url = f"{host}/api/tags"
+    return _fetch_models(host or _host(), timeout=MODEL_DISCOVERY_TIMEOUT)
+
+
+def _fetch_models(host: str, *, timeout: tuple[float, float]) -> list[dict[str, Any]]:
+    url = f"{host.strip().rstrip('/')}/api/tags"
     try:
-        resp = transport_request("ollama", "get", url, timeout=MODEL_DISCOVERY_TIMEOUT)
+        resp = transport_request("ollama", "get", url, timeout=timeout, allow_redirects=False)
+        if 300 <= getattr(resp, "status_code", 200) < 400:
+            raise RuntimeError("Ollama 服务返回重定向，请填写最终地址")
         resp.raise_for_status()
         data = resp.json()
-        models = data.get("models", [])
-        # 过滤掉含 'embed' 的模型
-        filtered = [m for m in models if isinstance(m, dict) and m.get("name") and "embed" not in str(m["name"]).lower()]
+        models = data.get("models") if isinstance(data, dict) else None
+        if not isinstance(models, list):
+            raise ValueError("没有收到 Ollama 模型列表，请检查服务地址")
+        filtered = []
+        seen = set()
+        for item in models:
+            if not isinstance(item, dict):
+                continue
+            name = item.get("name") or item.get("model")
+            name = name.strip() if isinstance(name, str) else ""
+            if not name or name in seen or "embed" in name.lower():
+                continue
+            seen.add(name)
+            filtered.append({**item, "name": name})
         return filtered
     except requests.exceptions.ConnectionError as e:
         raise ConnectionError(f"无法连接到 Ollama 服务 ({host}): {e}")
@@ -89,16 +113,21 @@ def translate_once(model, text, system_prompt="", terminology=None, timeout=60, 
     if response_format is not None:
         payload["format"] = response_format
     if options:
-        payload["options"] = options
+        # The JSON envelope is local to our batch encoder, not an Ollama option.
+        payload["options"] = {k: v for k, v in options.items() if k != "compact_json_protocol"}
 
     try:
         request_started = token_usage.record_request_start("ollama", model)
         try:
-            resp = transport_request("ollama", "post", url, json=payload, timeout=(10, timeout))
+            resp = transport_request("ollama", "post", url, json=payload, timeout=(10, timeout), allow_redirects=False)
         finally:
             token_usage.record_response_received("ollama", model, request_started)
         resp.raise_for_status()
         data = resp.json()
+        token_usage.record("ollama", model, {
+            "prompt_tokens": data.get("prompt_eval_count"),
+            "completion_tokens": data.get("eval_count"),
+        })
         result = data.get("response", "").strip()
         if not result:
             raise ValueError("Ollama 返回空响应")
@@ -110,8 +139,8 @@ def translate_once(model, text, system_prompt="", terminology=None, timeout=60, 
     except requests.exceptions.HTTPError as e:
         status = getattr(e.response, "status_code", None)
         if status == 404:
-            raise RuntimeError(f"模型不存在: {model}")
-        raise RuntimeError(f"HTTP 错误 (模型={model}): {e}")
+            raise ModelConfigurationError(f"模型不存在: {model}") from e
+        raise RuntimeError(f"HTTP 错误 (模型={model}): {e}") from e
     except Exception as e:
         raise RuntimeError(f"翻译失败 (模型={model}): {e}")
 
@@ -126,6 +155,8 @@ def translate(model, text, system_prompt="", terminology=None, timeout=60, optio
     for attempt in range(3):
         try:
             return translate_once(model, text, system_prompt=system_prompt, terminology=terminology, timeout=timeout, options=options, think=think, response_format=response_format)
+        except ModelConfigurationError:
+            raise
         except requests.exceptions.ConnectionError as e:
             last_error = ConnectionError(f"无法连接到 Ollama ({_host()}): {e}")
         except requests.exceptions.Timeout as e:
@@ -153,4 +184,4 @@ def get_system_prompts():
     return system_prompts()
 
 
-__all__ = ["connection_scope", "get_system_prompts", "list_models", "translate", "translate_once"]
+__all__ = ["connection_scope", "discover_models", "get_system_prompts", "list_models", "translate", "translate_once"]

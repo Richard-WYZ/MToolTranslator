@@ -60,17 +60,12 @@ async function exportResult(overwriteRequested) {
             state.exportReady = true;
         }
         var finalization = result.finalization || {};
-        var finalizeResult = null;
-        var cleanupConfirmed = false;
         if (finalization.confirmation_required && finalization.cleanup_token) {
+            // Retain history and its undo log. Deletion is a separate history action.
             try {
-                finalizeResult = await API.post("/export/finalize", {
-                    cleanup_token: finalization.cleanup_token,
-                    cleanup: cleanupConfirmed,
-                });
-            } catch (finalizeError) {
-                cleanupConfirmed = false;
-                toast("导出成功，但项目清理状态更新失败；历史记录已保留", "error");
+                await API.post("/export/finalize", { cleanup_token: finalization.cleanup_token, cleanup: false });
+            } catch (error) {
+                toast("导出成功，项目清理状态更新失败，历史记录已保留", "error");
             }
         }
         if (result.overwrote_original) {
@@ -80,27 +75,12 @@ async function exportResult(overwriteRequested) {
         } else {
             var link = document.createElement("a");
             link.href = "/api/download?path=" + encodeURIComponent(result.export_path)
-                + "&filename=" + encodeURIComponent(result.filename || project.fileName)
-                + (cleanupConfirmed && finalization.pending_download
-                    ? "&cleanup_token=" + encodeURIComponent(finalization.cleanup_token) : "");
+                + "&filename=" + encodeURIComponent(result.filename || project.fileName);
             link.download = result.filename || project.fileName;
             document.body.appendChild(link);
             link.click();
             link.remove();
-            toast(cleanupConfirmed && finalization.pending_download
-                ? "最终结果已导出，下载完成后将自动清理项目"
-                : "当前结果已导出；仍可继续复核并再次导出", "success");
-        }
-        if (finalizeResult && finalizeResult.cleaned) {
-            resetFile();
-            await Promise.all([loadHistory(), loadRecoveryBanner()]);
-        } else if (cleanupConfirmed && finalization.pending_download) {
-            resetFile();
-            window.setTimeout(function () {
-                Promise.all([loadHistory(), loadRecoveryBanner()]);
-            }, 1000);
-        } else if (cleanupConfirmed && finalizeResult && finalizeResult.error) {
-            toast("导出成功，但自动清理失败；项目已保留，可在历史记录中手动清除", "error");
+            toast("已导出当前结果，项目已保留", "success");
         }
     } catch (error) {
         toast(error.message, "error");
@@ -112,17 +92,20 @@ async function exportResult(overwriteRequested) {
 }
 
 async function refreshExportState() {
-    if (!activeFilePath()) {
+    var path = activeFilePath();
+    if (!path) {
         state.exportReady = false;
         updateActionStates();
         return;
     }
     try {
-        var result = await API.get("/export/status?file_path=" + encodeURIComponent(activeFilePath()));
+        var result = await API.get("/export/status?file_path=" + encodeURIComponent(path));
+        if (path !== activeFilePath()) return;
         state.exportReady = Boolean(result.ready);
         state.hasUnexportedResult = Boolean(result.dirty);
         state.originalFilePath = result.original_path || "";
     } catch (error) {
+        if (path !== activeFilePath()) return;
         state.exportReady = false;
     }
     updateActionStates();

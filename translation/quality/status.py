@@ -5,6 +5,7 @@ from typing import Any
 
 HARD_REVIEW_ISSUE_TYPES = {
     "empty_translation",
+    "composed_dependency_review_required",
     "untranslated_japanese",
     "model_refusal",
     "runtime_token_preservation",
@@ -19,6 +20,7 @@ HARD_REVIEW_ISSUE_TYPES = {
     "replacement_character_corruption",
     "short_fragment_repetition",
     "duplicated_clause",
+    "reply_polarity",
 }
 
 OPERATIONAL_DIAGNOSTIC_ISSUE_TYPES = {

@@ -1,4 +1,4 @@
-"""Shared acceptance and durable finalization for both parallel schedulers."""
+"""Shared acceptance and durable finalization for batched translation."""
 from __future__ import annotations
 
 from typing import Any, Callable, TYPE_CHECKING
@@ -71,8 +71,10 @@ def finalize_parallel_run(
             processed_targets=processed_targets, total_targets=total_targets,
             progress_callback=progress_callback,
         )
-        checkpoint.set_glossary_version(file_path, pipeline.glossary.version(), update_entries=True)
-        pipeline._update_token_usage(file_path)
+        checkpoint.set_glossary_version(
+            file_path, pipeline.glossary.version(), update_entries=True,
+            token_usage=pipeline._update_token_usage(),
+        )
         return processed_targets
     finally:
         if pipeline._writer:
