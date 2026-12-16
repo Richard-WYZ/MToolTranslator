@@ -10,14 +10,15 @@ from typing import Any
 
 from common.config_paths import runtime_model_benchmark_path
 from translation.benchmark.suite import SUITE_VERSION
-from translation.config import third_party_api_config
+from translation.config import ollama_host, third_party_api_config
 
 
-STORE_VERSION = 1
+STORE_VERSION = 2
+_LEGACY_SUITE = "ja-zh-model-selection-v1"
 _LOCK = threading.Lock()
 
 
-def _context_hash(provider: str, models: list[str]) -> str:
+def _context_hash(provider: str, models: list[str], *, suite: str = SUITE_VERSION) -> str:
     api = third_party_api_config() if provider == "api" else {}
     secret = str(api.get("api_key") or "")
     resolved_protocols: dict[str, str] = {}
@@ -42,8 +43,17 @@ def _context_hash(provider: str, models: list[str]) -> str:
         "model_protocols": dict(api.get("model_protocols") or {}),
         "resolved_protocols": resolved_protocols,
         "secret_hash": hashlib.sha256(secret.encode("utf-8")).hexdigest(),
-        "suite_version": SUITE_VERSION,
+        "suite_version": suite,
     }
+    if suite != _LEGACY_SUITE:
+        if provider == "ollama":
+            payload["base_url"] = ollama_host().rstrip("/")
+        else:
+            names = {model.removeprefix("api:") for model in models}
+            payload["model_protocols"] = {
+                key: value for key, value in payload["model_protocols"].items()
+                if str(key).removeprefix("api:") in names
+            }
     serialized = json.dumps(payload, ensure_ascii=True, sort_keys=True)
     return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
 
@@ -61,6 +71,13 @@ def load_benchmark() -> dict[str, Any]:
         provider = str(result.get("provider") or "api")
         models = [str(model) for model in result.get("models") or []]
         result["stale"] = result.get("context") != _context_hash(provider, models)
+        applied = payload.get("applied")
+        if isinstance(applied, dict) and applied.get("context") == result.get("context"):
+            # v0.6 kept the identity only on the report. Carry it forward
+            # before a later benchmark replaces that report.
+            applied.setdefault("provider", provider)
+            applied.setdefault("models", models)
+            applied.setdefault("suite", result.get("benchmark_version") or SUITE_VERSION)
     return payload
 
 
@@ -74,8 +91,7 @@ def save_benchmark(result: dict[str, Any]) -> bool:
         payload = load_benchmark()
         payload["version"] = STORE_VERSION
         payload["result"] = stored
-        if not isinstance(payload.get("applied"), dict) or payload["applied"].get("context") != stored["context"]:
-            payload["applied"] = None
+        # Running a comparison is read-only with respect to the chosen strategy.
         return _write(payload)
 
 
@@ -92,7 +108,11 @@ def apply_strategy(strategy: str) -> dict[str, str]:
         profile = profiles.get(selected)
         if not isinstance(profile, dict):
             raise ValueError(f"Unknown benchmark strategy: {selected}")
-        payload["applied"] = {"strategy": selected, "profile": dict(profile), "context": result.get("context")}
+        payload["applied"] = {
+            "strategy": selected, "profile": dict(profile), "context": result.get("context"),
+            "provider": result.get("provider") or "api", "models": result.get("models") or [],
+            "suite": SUITE_VERSION,
+        }
         if not _write(payload):
             raise OSError("Unable to persist benchmark selection")
         return dict(profile)
@@ -100,14 +120,23 @@ def apply_strategy(strategy: str) -> dict[str, str]:
 
 def applied_profile() -> dict[str, str]:
     payload = load_benchmark()
-    result = payload.get("result")
     applied = payload.get("applied")
-    if not isinstance(result, dict) or result.get("stale") or not isinstance(applied, dict):
+    if not isinstance(applied, dict) or not isinstance(applied.get("models"), list):
         return {}
-    if applied.get("context") != result.get("context"):
+    suite, provider = applied.get("suite"), applied.get("provider")
+    if suite not in {SUITE_VERSION, _LEGACY_SUITE} or provider not in {"api", "ollama"}:
         return {}
+    # Old local reports did not identify the host. Never reuse across hosts.
+    if suite == _LEGACY_SUITE and provider == "ollama":
+        return {}
+    models = [str(model) for model in applied["models"]]
     profile = applied.get("profile")
-    return dict(profile) if isinstance(profile, dict) else {}
+    if (not isinstance(profile, dict) or not profile.get("primary_model")
+            or any(str(name) not in models for name in profile.values() if name)):
+        return {}
+    if applied.get("context") != _context_hash(provider, models, suite=suite):
+        return {}
+    return dict(profile)
 
 
 def _write(payload: dict[str, Any]) -> bool:

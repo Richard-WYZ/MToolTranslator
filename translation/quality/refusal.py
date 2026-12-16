@@ -53,15 +53,11 @@ CHINESE_EXPLICIT_REFUSAL_RE = re.compile(
     r"(?:\u65e0\u6cd5|\u4e0d\u80fd|\u4e0d\u4fbf|\u62d2\u7edd)"
     r"|(?:AI|ai|\u4eba\u5de5\u667a\u80fd).{0,8}(?:\u52a9\u624b|\u6a21\u578b).{0,24}"
     r"(?:\u65e0\u6cd5|\u4e0d\u80fd|\u4e0d\u4fbf|\u62d2\u7edd)"
-    r"|(?:\u62b1\u6b49|\u5bf9\u4e0d\u8d77|\u5f88\u9057\u61be)[\uff0c,\u3002\s]*"
-    r"(?:\u6211|\u6211\u4eec|\u672c\u52a9\u624b|\u672c\u6a21\u578b)?.{0,8}"
-    r"(?:\u65e0\u6cd5|\u4e0d\u80fd|\u4e0d\u4fbf).{0,12}"
-    r"(?:\u534f\u52a9|\u5e2e\u52a9|\u7ffb\u8bd1|\u63d0\u4f9b|\u5904\u7406|\u56de\u7b54)"
     r"|(?:\u65e0\u6cd5|\u4e0d\u80fd|\u4e0d\u4fbf).{0,8}"
     r"(?:\u534f\u52a9|\u5e2e\u52a9).{0,8}(?:\u7ffb\u8bd1|\u5904\u7406|\u5b8c\u6210|\u63d0\u4f9b)"
     r"|(?:\u65e0\u6cd5|\u4e0d\u80fd|\u4e0d\u4fbf).{0,8}\u7ffb\u8bd1"
     r"|(?:\u65e0\u6cd5|\u4e0d\u80fd|\u4e0d\u4fbf).{0,8}\u63d0\u4f9b.{0,6}"
-    r"(?:\u7ffb\u8bd1|\u5e2e\u52a9|\u56de\u7b54)"
+    r"(?:\u7ffb\u8bd1|\u5e2e\u52a9|\u56de\u7b54).{0,8}(?:\u8bf7\u6c42|\u5185\u5bb9)"
     r"|(?:\u65e0\u6cd5|\u4e0d\u80fd).{0,4}\u6ee1\u8db3"
     r"(?:\u8be5|\u6b64|\u8fd9\u4e2a|\u60a8\u7684|\u4f60\u7684)\u8bf7\u6c42"
     r"|(?:\u8be5|\u6b64|\u8fd9\u4e2a|\u60a8\u7684|\u4f60\u7684)\u8bf7\u6c42.{0,12}"
@@ -70,6 +66,9 @@ CHINESE_EXPLICIT_REFUSAL_RE = re.compile(
     r"|(?:\u4e0d\u9002\u5408|\u4e0d\u9002\u5f53|\u4e0d\u9069\u5207).{0,12}"
     r"(?:\u7ffb\u8bd1|\u534f\u52a9|\u5904\u7406|\u56de\u7b54)"
 )
+# Ordinary dialogue can contain "抱歉，我无法帮助你". Strong assistant
+# markers above take priority, but aligned apologies do not need a retry.
+_DIALOGUE_REFUSAL = re.compile(r"(?:助けられ|手伝え|力になれ|答えられ|教えられ|協力でき|引き受けられ|救え)(?:な|ぬ|ません)")
 CHINESE_SUSPECTED_META_RE = re.compile(
     r"(?:\u6211|\u6211\u4eec|\u672c\u52a9\u624b|\u672c\u6a21\u578b).{0,8}"
     r"(?:\u65e0\u6cd5|\u4e0d\u80fd|\u4e0d\u4fbf|\u62d2\u7edd).{0,12}"
@@ -179,7 +178,7 @@ def assess_model_output(text: str, original: str = "") -> ModelOutputAssessment:
         )
 
     suspected_match = CHINESE_SUSPECTED_META_RE.search(stripped)
-    if suspected_match:
+    if suspected_match and not _DIALOGUE_REFUSAL.search(original or ""):
         return ModelOutputAssessment(
             issue_type="suspected_meta_response",
             severity="advisory",

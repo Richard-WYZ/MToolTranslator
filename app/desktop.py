@@ -25,6 +25,7 @@ if sys.stderr is None:
 import uvicorn
 import webview
 
+from app import app_version
 from app.services.desktop_sources import desktop_source_registry
 from app.services import workspace_drafts
 from common.paths import runtime_base_dir
@@ -191,7 +192,7 @@ def run_desktop(app):
         # 3. Create the pywebview window (no address bar by default)
         api = Api()
         window = webview.create_window(
-            title="MTool 汉化工具",
+            title=f"MTool 汉化工具  v{app_version()}",
             url=origin,
             width=1200,
             height=800,

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import os
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -24,7 +26,7 @@ def build_review_report(file_path: str, output_path: str | None = None) -> dict[
     review_entries: list[dict[str, Any]] = []
     derived_review_entries = 0
     for entry_key, entry in (data.get("entries", {}) or {}).items():
-        if not isinstance(entry, dict):
+        if not isinstance(entry, dict) or entry.get("pending_retranslation"):
             continue
         status = checkpoint.normalize_status(
             str(entry.get("status", "")),
@@ -52,7 +54,7 @@ def build_review_report(file_path: str, output_path: str | None = None) -> dict[
             "source_key": entry.get("source_key", entry.get("json_key", entry.get("original", ""))),
             "source_hash": entry.get("source_hash", ""),
             "source": entry.get("original", ""),
-            "translation": entry.get("output_translation", entry.get("translated", "")),
+            "translation": entry.get("translated", entry.get("output_translation", "")),
             "status": status,
             "entry_classification": entry.get("entry_classification", ""),
             "batch_id": entry.get("batch_id", ""),
@@ -86,10 +88,16 @@ def write_review_report(
     artifact_validation = reconcile_final_artifact(file_path, translated_path, audited_rows=audited_rows)
     payload = build_review_report(file_path, output_path)
     payload["artifact_validation"] = artifact_validation
-    target.write_text(
-        json.dumps(payload, ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
+    # A cancelled write must not truncate the last readable report.
+    fd, staged = tempfile.mkstemp(prefix=".review-", suffix=".tmp", dir=target.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(payload, stream, ensure_ascii=False, indent=2)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(staged, target)
+    finally:
+        Path(staged).unlink(missing_ok=True)
     return str(target)
 
 

@@ -432,19 +432,16 @@ def _post_inference(
 ) -> dict[str, Any]:
     """Record one physical request and keep a configured profile on its selected endpoint."""
     options = {"allow_redirects": False} if cfg.get("preset") else {}
-    request_started = token_usage.record_request_start("api", model_id)
-    try:
+    with token_usage.inference("api", model_id, payload, check_cancelled) as receipt:
         resp = transport_request(
             "api", "post", url, headers=headers, json=payload, timeout=(10, timeout), **options,
         )
-    finally:
-        token_usage.record_response_received("api", model_id, request_started)
-    _raise_for_status_with_body(resp, secret=key)
-    data = resp.json()
-    if not isinstance(data, dict):
-        raise RuntimeError("模型服务返回格式异常，请检查接口协议")
-    token_usage.record("api", model_id, data.get("usage"))
-    return data
+        _raise_for_status_with_body(resp, secret=key)
+        data = resp.json()
+        if not isinstance(data, dict):
+            raise RuntimeError("模型服务返回格式异常，请检查接口协议")
+        receipt(data.get("usage"))
+        return data
 
 
 def _chat_provider_options(cfg: dict[str, Any], payload: dict[str, Any]) -> None:
@@ -753,6 +750,8 @@ def translate_once(
                     if is_opencode_go and thinking_mode == "low" and stored_mode != "low":
                         _persist_thinking_mode(model, "low")
                 return output
+            except token_usage.BudgetExceeded:
+                raise
             except Exception as exc:
                 check_cancelled()
                 last_error = exc

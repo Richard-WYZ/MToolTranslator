@@ -4,8 +4,10 @@ import os
 import tempfile
 import threading
 import time
+from contextlib import nullcontext
 from typing import Any
 
+from translation.checkpoint.live import COMMIT_LOCK, LiveRows
 from translation.output.json_io import serialize_json_items
 
 
@@ -35,6 +37,8 @@ class TranslationWriter:
         self._stop = threading.Event()
         self._lock = threading.Lock()
         self._flush_lock = threading.Lock()
+        self._commit_lock = COMMIT_LOCK if isinstance(data_ref, LiveRows) else nullcontext()
+        self._published = False
         self._thread: threading.Thread | None = None
         self._updates = 0
         self._thread_error: BaseException | None = None
@@ -57,7 +61,7 @@ class TranslationWriter:
     def update_cell(self, row_idx: int, col_idx: int, text: str) -> bool:
         """Update one output cell and mark the writer dirty."""
         updated = False
-        with self._lock:
+        with self._commit_lock, self._lock:
             if self.file_type == "json":
                 items = self.data_ref
                 if 0 <= row_idx < len(items):
@@ -75,7 +79,7 @@ class TranslationWriter:
         return updated
 
     def flush(self) -> None:
-        with self._flush_lock:
+        with self._commit_lock, self._flush_lock:
             # Snapshot and write in the same serialization domain. Otherwise
             # an older snapshot can acquire the write lock after a newer one.
             with self._lock:
@@ -84,11 +88,19 @@ class TranslationWriter:
                 self._dirty.clear()
             try:
                 self._write_atomic(snapshot)
+                self._published = True
             except BaseException:
                 with self._lock:
                     self._updates = max(1, self._updates)
                     self._dirty.set()
                 raise
+
+    def ensure_published(self) -> None:
+        """Publish empty outputs too, without rewriting a just-flushed large file."""
+        with self._commit_lock, self._lock:
+            pending = self._updates > 0 or not self._published
+        if pending:
+            self.flush()
 
     def stop(self) -> None:
         self._stop.set()
@@ -168,6 +180,8 @@ class TranslationWriter:
         try:
             with os.fdopen(fd, "w", encoding=self.encoding, newline="") as f:
                 f.write(content)
+                f.flush()
+                os.fsync(f.fileno())
             os.replace(tmp_path, self.output_path)
         finally:
             if os.path.exists(tmp_path):

@@ -72,9 +72,12 @@ def init_checkpoint(*args: Any, **kwargs: Any) -> dict[str, Any]:
 
 def initialize_import(
     file_path: str, records: list[dict[str, Any]], *, write_output: Callable[[], None],
+    model: str = "imported", previous_rows: dict[str, list[str]] | None = None,
 ) -> dict[str, Any]:
     _sync_checkpoint_dir()
-    return _store.initialize_import(file_path, records, write_output=write_output)
+    return _store.initialize_import(
+        file_path, records, write_output=write_output, model=model, previous_rows=previous_rows,
+    )
 
 
 def set_token_usage(file_path: str, token_usage: dict[str, Any]) -> None:

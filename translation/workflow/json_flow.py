@@ -3,39 +3,14 @@ from __future__ import annotations
 from typing import Any, Callable, TYPE_CHECKING
 
 import translation.checkpoint as checkpoint
-from translation.analysis import (
-    COMPOSITION_VERSION,
-    NEIGHBOR_CONTEXT_VERSION,
-    build_mtool_composition_plan,
-    build_mtool_neighbor_context_plan,
-)
-from translation.batching import (
-    build_batch_system_prompt,
-    build_line_batch_system_prompt,
-    build_parent_batch_system_prompt,
-)
-from translation.classification import (
-    CLASSIFICATION_VERSION,
-    SENSITIVITY_CLASSIFIER_VERSION,
-)
-from translation.config import (
-    batch_translation_config,
-    fallback_models,
-    system_prompts,
-    think_setting,
-)
+from translation.analysis import build_mtool_composition_plan, build_mtool_neighbor_context_plan
+from translation.batching.interruption import check_service, interrupted
+from translation.checkpoint.live import current_rows
 from translation.input import load_json_items
-from translation.models import model_configuration
-from translation.output import TranslationWriter, write_json_items
-from translation.protection import (
-    PROTECTED_RESTORATION_VERSION,
-    SYMBOL_PROTECTION_VERSION,
-)
-from translation.quality import QUALITY_RULES_VERSION, quality_prompt_rules
-from translation.quality.retry import RETRY_POLICY_VERSION
-from translation.terminology.candidate_policy import CANDIDATE_POLICY_VERSION
-from translation.terminology.name_preflight import NAME_PREFLIGHT_VERSION, run_name_preflight
+from translation.output import TranslationWriter
+from translation.terminology.name_preflight import run_name_preflight
 from translation.workflow.glossary_finalize import finalize_glossary_evidence
+from translation.workflow.resume import plan_rows, resume_context
 
 
 if TYPE_CHECKING:
@@ -54,7 +29,12 @@ def translate_json_workflow(
     items = load_json_items(file_path)
     # The parser returns immutable string pairs. Each translated row replaces
     # a pair in this list, so copying the full object graph adds no isolation.
-    translated_items = list(items)
+    live = current_rows()
+    if live is not None:
+        live.initialize(items)
+        translated_items = live
+    else:
+        translated_items = list(items)
     mtool = pipeline._is_mtool_json(items)
     total_targets = (
         len(items)
@@ -62,37 +42,12 @@ def translate_json_workflow(
         else sum(1 for key, value in items if pipeline._json_source_text(key, value, mtool).strip())
     )
     batch_cfg = pipeline._batch_translation_config()
-    if mtool and not pipeline._uses_custom_translate_cell():
-        sources = [pipeline._json_source_text(key, value, mtool) for key, value in items]
-        seeded = pipeline.glossary.preseed_from_sources(sources)
-        confirmed_names = []
-        if batch_cfg.get("name_preflight_enabled", True):
-            verifier_model = next((
-                str(model) for model in (
-                    batch_cfg.get("api_fast_model"),
-                    batch_cfg.get("api_quality_model"),
-                )
-                if model and str(model) != pipeline.model
-            ), "")
-            confirmed_names = run_name_preflight(
-                sources=sources,
-                glossary=pipeline.glossary,
-                primary_model=pipeline.model,
-                verifier_model=verifier_model,
-                call_model=pipeline._batch_translate_call,
-            )
-        if seeded or confirmed_names:
-            pipeline.glossary.save()
-    freeze_glossary = bool(
-        batch_cfg.get("glossary_freeze_during_translation", True)
-    )
-    if freeze_glossary:
-        pipeline.glossary.freeze()
     pipeline._mtool_composition_plan = None
     pipeline._mtool_neighbor_context_plan = None
     if (
         mtool
         and not pipeline._uses_custom_translate_cell()
+        and batch_cfg.get("enabled", True)
         and batch_cfg.get("mtool_composition_enabled", True)
     ):
         pipeline._mtool_composition_plan = build_mtool_composition_plan(
@@ -119,49 +74,7 @@ def translate_json_workflow(
                 batch_cfg.get("mtool_neighbor_context_min_dialogue_items", 3)
             ),
         )
-    resume_model_configuration = checkpoint.build_resume_model_configuration(
-        model_configuration(pipeline.model),
-        batch_cfg,
-        think=think_setting(),
-        fallback_models=fallback_models(),
-    )
-    prompt_version = checkpoint.build_prompt_version({
-        "prompt_style": pipeline.prompt_style,
-        "active_system_prompt": pipeline.system_prompt,
-        "configured_system_prompts": system_prompts(),
-        "batch_json_prompt": build_batch_system_prompt(
-            compact=bool(batch_cfg.get("compact_json_protocol", False))
-        ),
-        "batch_json_context_prompt": build_batch_system_prompt(
-            compact=bool(batch_cfg.get("compact_json_protocol", False)),
-            include_context=True,
-        ),
-        "batch_json_review_prompt": build_batch_system_prompt(
-            compact=bool(batch_cfg.get("compact_json_protocol", False)),
-            include_review=True,
-            include_context=True,
-        ),
-        "batch_line_prompt": build_line_batch_system_prompt(),
-        "batch_parent_prompt": build_parent_batch_system_prompt(),
-        "quality_rules": quality_prompt_rules(),
-        "quality_rules_version": QUALITY_RULES_VERSION,
-        "retry_policy_version": RETRY_POLICY_VERSION,
-        "classification_version": CLASSIFICATION_VERSION,
-        "candidate_policy_version": CANDIDATE_POLICY_VERSION,
-        "name_preflight_version": NAME_PREFLIGHT_VERSION,
-        "sensitivity_classifier_version": SENSITIVITY_CLASSIFIER_VERSION,
-        "protected_restoration_version": PROTECTED_RESTORATION_VERSION,
-        "symbol_protection_version": SYMBOL_PROTECTION_VERSION,
-        "mtool_composition_version": COMPOSITION_VERSION,
-        "mtool_neighbor_context_version": NEIGHBOR_CONTEXT_VERSION,
-    })
-    glossary_version = pipeline.glossary.version()
-    pipeline._resume_context = {
-        "translation_direction": "ja-Hans",
-        "prompt_version": prompt_version,
-        "glossary_version": glossary_version,
-        "model_configuration": resume_model_configuration,
-    }
+    pipeline._resume_context = resume_context(pipeline, batch_cfg)
     initialized = checkpoint.init_checkpoint(
         file_path,
         total=total_targets,
@@ -170,11 +83,9 @@ def translate_json_workflow(
         prompt_style=pipeline.prompt_style,
         translate_columns=[1],
         file_type="json",
-        model_configuration=resume_model_configuration,
-        translation_direction="ja-Hans",
-        prompt_version=prompt_version,
-        glossary_version=glossary_version,
+        **pipeline._resume_context,
         share_model_configuration=True,
+        prepare_run=lambda data: plan_rows(pipeline, translated_items, data, batch_cfg, preview=False),
     )
     # The initialized snapshot already includes the replayed progress journal.
     # MTool stores one translated value at column 0 for each source key.
@@ -183,6 +94,46 @@ def translate_json_workflow(
         if isinstance(entry := initialized["entries"].get(f"{idx}_0"), dict)
     } if initialized["entries"] else {}
     del initialized
+    # Name verification may itself be billable. Limit it to the outstanding
+    # text after reuse has been decided and checkpointed.
+    if mtool and not pipeline._uses_custom_translate_cell():
+        sources = [
+            key for idx, (key, _value) in enumerate(items)
+            if (idx, 0) not in completed or completed[idx, 0].get("pending_retranslation")
+        ]
+        seeded = pipeline.glossary.preseed_from_sources(sources) if sources else 0
+        confirmed_names = []
+        if sources and batch_cfg.get("name_preflight_enabled", True) and batch_cfg.get("api_model_routing_enabled"):
+            verifier_model = next((
+                str(model) for model in (
+                    batch_cfg.get("api_fast_model"),
+                    batch_cfg.get("api_quality_model"),
+                )
+                if model and str(model) != pipeline.model
+            ), "")
+            confirmed_names = run_name_preflight(
+                sources=sources,
+                glossary=pipeline.glossary,
+                primary_model=pipeline.model,
+                verifier_model=verifier_model,
+                call_model=pipeline._batch_translate_call,
+            )
+        if seeded or confirmed_names:
+            pipeline.glossary.save()
+        if confirmed_names:
+            # New names apply to pending text. Do not invalidate the rows
+            # explicitly reused by the run that just confirmed them.
+            version = pipeline.glossary.version()
+            checkpoint.set_glossary_version(file_path, version, update_entries=True)
+            pipeline._resume_context["glossary_version"] = version
+            for entry in completed.values():
+                if not entry.get("glossary_pending_sources"):
+                    entry["glossary_version"] = version
+    freeze_glossary = bool(batch_cfg.get("glossary_freeze_during_translation", True))
+    if freeze_glossary:
+        pipeline.glossary.freeze()
+    pipeline._check_control_flags()
+    check_service()
     target_path = output_path or pipeline._default_output_path(file_path)
     api_parallel = pipeline._uses_api_parallel_batches(batch_cfg)
     pipeline._writer = TranslationWriter(
@@ -260,7 +211,7 @@ def translate_json_workflow(
 
             if manual or pipeline._is_resumable_checkpoint_entry(cp_entry, source_text):
                 translated = cp_entry.get("translated", source_text)
-                deterministic = "" if manual else pipeline._deterministic_translation(source_text)
+                deterministic = "" if manual or cp_entry.get("adopted_translation") else pipeline._deterministic_translation(source_text)
                 if (
                     not pipeline._uses_custom_translate_cell()
                     and deterministic
@@ -352,7 +303,8 @@ def translate_json_workflow(
         try:
             if freeze_glossary:
                 pipeline.glossary.thaw()
-            finalize_glossary_evidence(pipeline, file_path, {}, translated_items)
+            if not interrupted() and not pipeline._cancel_event.is_set():
+                finalize_glossary_evidence(pipeline, file_path, {}, translated_items)
             checkpoint.set_glossary_version(
                 file_path, pipeline.glossary.version(), update_entries=True,
                 token_usage=pipeline._update_token_usage(),
@@ -361,7 +313,7 @@ def translate_json_workflow(
             if pipeline._writer:
                 pipeline._writer.stop()
 
-    write_json_items(translated_items, target_path)
+    pipeline._writer.ensure_published()
     return translated_items
 
 

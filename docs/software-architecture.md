@@ -229,6 +229,32 @@ The final MTool output preserves source keys, order, and JSON shape. Only values
 may change. Protected tokens, identifiers, numbers, and required line breaks
 are validated before acceptance.
 
+## Project versions and recovery
+
+The source key and original ordering remain authoritative for identity.
+Within a project, the durable checkpoint owns finished values and manual
+edits. The output JSON is a materialized copy. A row marked
+`pending_retranslation` may carry the last usable value while awaiting
+work. Exclude these rows from completion and review counts. During a live
+run, recheck manual ownership when applying a response and flushing its
+journal. Validate the output against durable values before export.
+
+The preview and worker use the same row plan in
+`translation/workflow/resume.py`. The saved profile restores its scheduling
+separately from the semantic model configuration. A service interruption
+preserves settled requests and leaves unsent work pending. The request
+budget in `translation/usage/budget.py` reserves capacity for concurrent
+inference and settles receipts per request.
+
+`app/services/versions.py` protects the old version before whole-project
+retranslation. Content conflicts require an explicit choice and preserve
+the other version. `app/services/incremental.py` creates a new project
+from a new upload, matching exact raw keys to an explicitly selected
+predecessor. Candidate suggestions never authorize reuse. Keep changed
+row references separate from automatic output. Project histories share
+a family ID while their files, checkpoints and recycle-bin operations
+remain independent.
+
 ## Configuration
 
 `translation/settings.py` owns mutable defaults and `.env` loading.

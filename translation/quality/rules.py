@@ -3,7 +3,7 @@ from __future__ import annotations
 import re
 import unicodedata
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 
 from translation.protection.layout import split_message_wrapper
 from translation.protection.runtime import (
@@ -27,7 +27,7 @@ from translation.protection.runtime import (
 from translation.quality.refusal import JAPANESE_KANA_RE, SMALL_TSU_RE, has_japanese
 
 
-QUALITY_RULES_VERSION = "quality-rules-v20-dialogue-and-game-values"
+QUALITY_RULES_VERSION = "quality-rules-v22-context"
 FIXED_TRANSLATIONS: dict[str, str] = {
     "continue": "继续",
     "new game": "新游戏",
@@ -106,6 +106,9 @@ _MENU_LABELS = {
     "最大HP": "最大HP", "最大MP": "最大MP", "所持金": "持有金钱",
     "攻撃": "攻击", "防御": "防御", "逃げる": "逃跑", "閉じる": "关闭",
     "戻る": "返回", "次へ": "下一页", "前へ": "上一页", "はい": "是", "いいえ": "否",
+    "戦闘終了": "战斗结束", "戦闘開始": "战斗开始", "残金不足": "余额不足", "所持金不足": "金钱不足",
+    "所持品": "持有物品", "経験値": "经验值", "必要経験値": "所需经验值", "戦闘不能": "无法战斗",
+    "開始": "开始", "終了": "结束", "設定": "设置", "選択": "选择", "変更": "更改", "状態": "状态",
 }
 
 # Only unambiguous replies, never a substring inside a name or repeated sound.
@@ -118,7 +121,9 @@ _TRANSLATED_MINUTES = re.compile(r"([0-9０-９])分(\s*)$")
 def _fixed_translation_pattern() -> re.Pattern[str]:
     # Longest phrases win. Compile once instead of sorting and compiling the
     # whole dictionary on every candidate, retry and post-processing pass.
-    sources = sorted(FIXED_TRANSLATIONS, key=len, reverse=True)
+    # The standalone monster label has a default. The syllables inside
+    # オーク材, オークション or ordinary dialogue need context instead.
+    sources = sorted((key for key in FIXED_TRANSLATIONS if key != "オーク"), key=len, reverse=True)
     latin = "|".join(re.escape(src) for src in sources if src.isascii())
     japanese = "|".join(re.escape(src) for src in sources if not src.isascii())
     return re.compile(rf"(?<![A-Za-z0-9_])(?ai:{latin})(?![A-Za-z0-9_])|{japanese}")
@@ -482,17 +487,29 @@ def normalize_small_tsu_residue(text: str) -> str:
     return transform_visible_text(value, lambda part: SMALL_TSU_RE.sub("", part))
 
 
-def apply_fixed_translations(text: str) -> str:
+def _respect_terms(before: str, after: str, term_hits: Sequence[dict[str, str]]) -> str:
+    """An optional wording fix must never remove a confirmed glossary target."""
+    if before != after and term_hits:
+        for hit in term_hits:
+            target = hit.get("target")
+            if target and after.count(target) < before.count(target):
+                return before
+    return after
+
+
+def apply_fixed_translations(text: str, *, term_hits: Sequence[dict[str, str]] = ()) -> str:
     if not text or not _FIXED_RE.search(text):
         return text
 
     def localize(visible: str) -> str:
         return _FIXED_RE.sub(lambda match: FIXED_TRANSLATIONS[match[0].lower()], visible)
 
-    return transform_visible_text(text, localize)
+    return _respect_terms(text, transform_visible_text(text, localize), term_hits)
 
 
-def apply_source_conditioned_fixes(source: str, translated: str) -> str:
+def apply_source_conditioned_fixes(
+    source: str, translated: str, *, term_hits: Sequence[dict[str, str]] = (),
+) -> str:
     if not translated:
         return translated
     result = normalize_small_tsu_residue(translated)
@@ -506,8 +523,14 @@ def apply_source_conditioned_fixes(source: str, translated: str) -> str:
         result = restore_open_tag_prefixes(source, result)
     if TECHNICAL_MARKER_RE.search(source):
         visible_source = "\0".join(source[a:b] for a, b in visible_text_ranges(source))
-        return transform_visible_text(result, lambda part: _fix_visible_terms(visible_source, part))
-    return _fix_visible_terms(source, result)
+        result = transform_visible_text(result, lambda part: _fix_visible_terms(visible_source, part))
+    else:
+        result = _fix_visible_terms(source, result)
+    return _respect_terms(translated, result, term_hits)
+
+
+_OAK_PLANTING = re.compile(r"オーク(?:の)?(?:苗木?|若木)(?:を|は|が|に).{0,6}(?:植|育|栽培|成長)")
+_MISREAD_SEEDLING = re.compile(r"兽人(?:的)?(?:树苗|苗木|幼苗|幼树|苗)")
 
 
 def _fix_visible_terms(source: str, result: str) -> str:
@@ -518,8 +541,13 @@ def _fix_visible_terms(source: str, result: str) -> str:
     if "メスガキ" in source:
         result = result.replace("女童", "小恶女")
         result = result.replace("幼女", "小恶女")
-    if "オーク" in source:
-        result = result.replace("橡树", "兽人")
+    if source.strip() == "オーク" and result.strip() == "橡树":
+        result = result.replace("橡树", "兽人", 1)
+    elif ("オーク" in source and source.count("オーク") == 1 and result.count("兽人") == 1
+          and _OAK_PLANTING.search(source)):
+        # Both the noun and the action must indicate a seedling. Never
+        # rewrite a character planting a tree, or a glossary override.
+        result = _MISREAD_SEEDLING.sub("橡树苗", result, count=1)
     if "ショーツ" in source:
         result = result.replace("短裤", "内裤")
     if "スパッツ" in source:
@@ -576,6 +604,11 @@ def suspicious_artifacts(text: str) -> list[str]:
     return artifacts
 
 
+# Shared Han labels (女神, 武器) are common. Flag only known untranslated
+# menu strings and distinctive non-simplified glyphs as advisory findings.
+_JAPANESE_GAME_GLYPHS = re.compile(r"[戦闘撃経験値続薬読売図録発専気強帰対敵開閉終選択変損残備買実獲習覚転覧復動設態済詳]")
+
+
 def is_valid_identical_han_translation(text: str) -> bool:
     """Allow unchanged Han-only text that is already usable as Chinese."""
     normalized = unicodedata.normalize("NFKC", str(text or "")).strip()
@@ -583,6 +616,9 @@ def is_valid_identical_han_translation(text: str) -> bool:
         normalized
         and HAN_RE.search(normalized)
         and not JAPANESE_KANA_RE.search(normalized)
+        and not _JAPANESE_GAME_GLYPHS.search(normalized)
+        and _MENU_LABELS.get(normalized, normalized) == normalized
+        and FIXED_TRANSLATIONS.get(normalized, normalized) == normalized
     )
 
 
@@ -595,14 +631,14 @@ def _normalized_numeric_values(text: str) -> list[str]:
 
 
 def _swapped_line_values(source: str, target: str, values: Callable[[str], list[str]]) -> bool:
-    """Detect exchanged rows, allowing Chinese to reorder values within a row."""
+    """Match values to their display row, allowing reordering within a row."""
     if "\n" not in source and "\r" not in source:
         return False
-    before = [tuple(sorted(values(line))) for line in source.splitlines()]
-    if len({line for line in before if line}) < 2:
+    lines = LINE_BREAK_RE.split(source)
+    before = [tuple(sorted(values(line))) for line in lines]
+    if sum(bool(row) for row in before) < 2 and sum(":" in line or "：" in line for line in lines) < 2:
         return False
-    after = [tuple(sorted(values(line))) for line in target.splitlines()]
-    return before != after and Counter(before) == Counter(after)
+    return before != [tuple(sorted(values(line))) for line in LINE_BREAK_RE.split(target)]
 
 
 def _ordered_controls(controls: list[str]) -> list[str]:
@@ -638,16 +674,15 @@ def translation_issues(original: str, translated: str, short_label: bool = False
         })
     source_controls = VARIABLE_RE.findall(original)
     target_controls = VARIABLE_RE.findall(translated)
-    if source_controls != target_controls:
-        if (
-            Counter(source_controls) != Counter(target_controls)
-            or _ordered_controls(source_controls) != _ordered_controls(target_controls)
-            or _swapped_line_values(original, translated, VARIABLE_RE.findall)
-        ):
-            issues.append({
-                "type": "runtime_token_preservation",
-                "message": "A control code, variable or URL changed, disappeared or moved out of order.",
-            })
+    controls_changed = source_controls != target_controls and (
+        Counter(source_controls) != Counter(target_controls)
+        or _ordered_controls(source_controls) != _ordered_controls(target_controls)
+    )
+    if controls_changed or (source_controls and _swapped_line_values(original, translated, VARIABLE_RE.findall)):
+        issues.append({
+            "type": "runtime_token_preservation",
+            "message": "A control code, variable or URL changed, disappeared or moved between rows.",
+        })
     if source_controls or target_controls:
         # Neither placeholder braces nor the Japanese text in a control
         # parameter form part of the visible message.
@@ -691,6 +726,9 @@ def translation_issues(original: str, translated: str, short_label: bool = False
 
     if _NEGATIVE_REPLY.match(original) and _POSITIVE_TARGET.match(translated):
         issues.append({"type": "reply_polarity", "message": "日文以否定回答开头，译文却以肯定回答开头。"})
+    if ("オーク" in original and "兽人" in translated and original.count("オーク") == 1
+            and _OAK_PLANTING.search(original) and _MISREAD_SEEDLING.search(translated)):
+        issues.append({"type": "ambiguous_plant_term", "message": "句子涉及种植树苗，请核对这里的「オーク」指橡树还是兽人。"})
 
     if translated.count("\ufffd") > original.count("\ufffd"):
         issues.append({
@@ -811,13 +849,15 @@ def translation_issues(original: str, translated: str, short_label: bool = False
             "message": "Only a number was returned for a label or message with visible text.",
         })
     if Counter(source_numbers) != Counter(target_numbers) or (
-        len(source_numbers) >= 2 and _swapped_line_values(original, translated, _normalized_numeric_values)
+        source_numbers and _swapped_line_values(original, translated, _normalized_numeric_values)
     ):
         issues.append({
             "type": "numeric_preservation",
             "message": "Check the values, signs, percentages and placement of numbers across lines.",
         })
 
+    if _DURATION_LABEL.fullmatch(original) and not re.search(r"[0-9０-９]\s*(?:分(?:钟|鐘)?(?!数|值|率)|min(?:utes?)?\b)", translated, re.I):
+        issues.append({"type": "duration_unit", "message": "原文以分钟计时，请核对译文的时间单位。"})
     residue = english_residue(translated, original=original)
     if residue:
         issues.append({

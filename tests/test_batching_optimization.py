@@ -1702,6 +1702,7 @@ def test_batch_resume_retranslates_after_prompt_change(monkeypatch, tmp_path):
         "json_batch_size": 10,
         "max_batch_chars": 4000,
         "protocol": "json",
+        "compact_json_protocol": False,
     })
     try:
         path = tmp_path / "sample.json"

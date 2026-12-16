@@ -169,7 +169,12 @@ def test_filtered_retry_endpoint_limits_rows_and_rejects_disabled_model(project,
         payload = {"file_path": path, "scope": "filter", "filter": "all", "model": "api:light",
                    "query": "译文为空", "search_scope": "reason"}
         assert client.post("/api/review/retry", json={**payload, "model": "api:disabled"}).status_code == 400
-        response = client.post("/api/review/retry", json=payload)
+        assert client.post("/api/review/retry", json=payload).status_code == 409
+        estimate = client.post("/api/review/retry/preflight", json=payload).json()
+        assert estimate["requires_confirmation"] and not calls
+        response = client.post("/api/review/retry", json={
+            **payload, "delivery_id": estimate["delivery_id"], "allow_extra": True,
+        })
         assert response.status_code == 200, response.text
         task = registry[response.json()["task_id"]]
         task._thread.join(timeout=5)

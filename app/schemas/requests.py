@@ -22,7 +22,12 @@ class PromoteGlossaryRequest(BaseModel):
     target: Optional[str] = None
 
 
-class TranslateStartRequest(BaseModel):
+class RunOptions(BaseModel):
+    resume_mode: Literal["auto", "remaining", "retranslate"] = "auto"
+    budget: Dict[str, Any] = Field(default_factory=dict)
+
+
+class TranslateStartRequest(RunOptions):
     file_path: str
     model: Optional[str] = None
     provider: Optional[str] = None
@@ -31,15 +36,16 @@ class TranslateStartRequest(BaseModel):
     profile_options: Dict[str, Any] = {}
 
 
-class PreflightRequest(BaseModel):
+class PreflightRequest(RunOptions):
     file_path: str
+    saved_profile: bool = False
     model: Optional[str] = None
     provider: Optional[str] = None
     execution_profile: str = "quality_first"
     profile_options: Dict[str, Any] = {}
 
 
-class RecoveryResumeRequest(BaseModel):
+class RecoveryResumeRequest(RunOptions):
     file_path: str
     model: Optional[str] = None
     prompt_style: str = "professional"
@@ -110,6 +116,7 @@ class SettingsBenchmarkStartRequest(BaseModel):
     provider: Literal["api", "ollama"]
     models: List[str] = Field(default_factory=list)
     mode: Literal["quick", "standard", "deep"] = "standard"
+    budget: Dict[str, Any] = Field(default_factory=dict)
 
 
 class SettingsBenchmarkApplyRequest(BaseModel):
@@ -141,6 +148,18 @@ class HistoryProjectNameRequest(BaseModel):
     project_name: str = ""
 
 
+class VersionRequest(BaseModel):
+    file_path: str
+    previous_path: str
+    revision: str = ""
+
+
+class ReconcileRequest(BaseModel):
+    file_path: str
+    choice: Literal["checkpoint", "output"]
+    revision: str
+
+
 class DesktopImportRequest(BaseModel):
     source_token: str
 
@@ -165,9 +184,15 @@ class ReviewBatchSaveRequest(BaseModel):
     edits: List[Dict[str, Any]]
 
 
-class AIReviewRequest(BaseModel):
+class DeliveryOptions(BaseModel):
+    delivery_id: Optional[str] = None
+    allow_extra: bool = False
+    budget: Dict[str, Any] = Field(default_factory=dict)
+
+
+class AIReviewRequest(DeliveryOptions):
     file_path: str
-    scope: Literal["required", "all", "selected", "filter"] = "required"
+    scope: Literal["required", "all", "selected", "filter", "sample"] = "required"
     rows: List[int] = Field(default_factory=list)
     filter: str = "issues"
     query: str = ""
@@ -179,7 +204,7 @@ class AIReviewRequest(BaseModel):
     auto_retry: bool = True
 
 
-class ReviewRetryRequest(BaseModel):
+class ReviewRetryRequest(DeliveryOptions):
     file_path: str
     model: str
     scope: Literal["required", "selected", "filter"] = "required"
@@ -191,3 +216,4 @@ class ReviewRetryRequest(BaseModel):
 
 class AIReviewActionRequest(BaseModel):
     file_path: str
+    budget: Dict[str, Any] = Field(default_factory=dict)

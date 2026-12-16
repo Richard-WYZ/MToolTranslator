@@ -1,6 +1,8 @@
 from __future__ import annotations
 
-from typing import Any
+from contextlib import contextmanager
+from contextvars import ContextVar
+from typing import Any, Iterator
 
 from translation.config import default_model, disabled_models, model_provider, ollama_host, ollama_manual_models, third_party_api_config
 from translation.models import api_client, ollama_client
@@ -135,6 +137,49 @@ def list_models(
     return models
 
 
+_ALLOWED_MODELS: ContextVar[frozenset[str] | None] = ContextVar("translation_models", default=None)
+
+
+def route_models(primary: str, config: dict[str, Any]) -> frozenset[str]:
+    """Pin the permitted destinations of an explicitly selected profile."""
+    selected = {primary}
+    if config.get("api_model_routing_enabled"):
+        selected.update([config.get("api_fast_model"), config.get("api_quality_model")])
+    if config.get("api_sensitive_routing_enabled"):
+        selected.update([config.get("api_sensitive_model"), config.get("api_sensitive_fallback_model")])
+    return frozenset(str(name) for name in selected if name)
+
+
+@contextmanager
+def selected_profile(primary: str, config: dict[str, Any] | None) -> Iterator[None]:
+    """Copied into worker threads alongside the budget and transport scope."""
+    allowed = route_models(primary, config) if config is not None else None
+    token = _ALLOWED_MODELS.set(allowed)
+    try:
+        yield
+    finally:
+        _ALLOWED_MODELS.reset(token)
+
+
+def _dispatch(model: str, client: Any, text: str, **kwargs) -> str:
+    selected = _ALLOWED_MODELS.get()
+    if selected is None:
+        return client.translate_once(_clean_model(model), text, **kwargs)
+    from translation.batching.interruption import check_service, interrupt
+    from translation.models.transport import ModelConfigurationError
+
+    check_service()
+    try:
+        if model not in selected:
+            raise ModelConfigurationError("本次任务未启用该附加模型")
+        return client.translate_once(_clean_model(model), text, **kwargs)
+    except Exception as exc:
+        # Legacy single-line retries may swallow a provider error. Remember
+        # the pause here before any fallback can make another physical call.
+        interrupt(exc)
+        raise
+
+
 def translate_once(
     model: str,
     text: str,
@@ -148,11 +193,9 @@ def translate_once(
     probe_all_protocols: bool = False,
 ) -> str:
     provider = _provider_for_model(model)
-    clean_model = _clean_model(model)
     client = api_client if provider == "api" else ollama_client
-    return client.translate_once(
-        clean_model,
-        text,
+    return _dispatch(
+        model, client, text,
         system_prompt=system_prompt,
         terminology=terminology,
         timeout=timeout,
@@ -184,11 +227,9 @@ def translate(
     single-request entry point so one quality budget maps to one request.
     """
     provider = _provider_for_model(model)
-    clean_model = _clean_model(model)
     client = api_client if provider == "api" else ollama_client
-    return client.translate_once(
-        clean_model,
-        text,
+    return _dispatch(
+        model, client, text,
         system_prompt=system_prompt,
         terminology=terminology,
         timeout=timeout,

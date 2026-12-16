@@ -9,8 +9,8 @@ from app.services.files import require_mtool_json_file
 from app.services.model_operations import check_cancelled, foreground_operation
 from app.services.models import available_models, system_prompts, translate_text
 from app.services.runtime_profiles import public_runtime_configuration, resolve_execution_profile
+from app.services.translation_task_service import run_configuration, saved_execution_profile
 from translation import checkpoint
-from translation.analysis import classify_mtool_file
 
 
 router = APIRouter()
@@ -77,23 +77,33 @@ def preflight(req: PreflightRequest):
     if not os.path.isfile(req.file_path):
         raise HTTPException(status_code=404, detail="File not found")
     require_mtool_json_file(req.file_path)
+    checkpoint_data = checkpoint.load_checkpoint(req.file_path, share_model_configuration=True)
+    checkpoint_model = str(checkpoint_data.get("model") or "")
+    if req.saved_profile:
+        from translation.models.router import connection_changed
+        if not checkpoint_model or checkpoint_model in {"incremental", "imported"}:
+            raise HTTPException(409, "请先选择本次使用的翻译模型")
+        if connection_changed(checkpoint_model, checkpoint_data.get("model_configuration") or {}):
+            raise HTTPException(409, "连接已切换。请恢复原服务，或选「更换模型」继续翻译。")
+        req.model, req.provider = checkpoint_model, None
+        req.execution_profile, req.profile_options = saved_execution_profile(checkpoint_data, checkpoint_model)
+        if req.resume_mode == "auto" and not checkpoint_data.get("resume_schema"):
+            req.resume_mode = "remaining"
     selected_model, batch_cfg, profile = resolve_execution_profile(
         req.execution_profile,
         req.model,
         req.provider,
         req.profile_options,
     )
-    analysis = classify_mtool_file(req.file_path)
-    model_bound = sum(
-        int(count or 0)
-        for key, count in analysis.get("classes", {}).items()
-        if key.endswith("_model")
-    )
-    checkpoint_data = checkpoint.load_checkpoint(req.file_path, share_model_configuration=True)
+    analysis = {}
+    from translation.runtime import preview_translation
+    batch_cfg = run_configuration(batch_cfg, resume_mode=req.resume_mode, budget=req.budget)
+    plan = preview_translation(req.file_path, selected_model, batch_cfg, resume_mode=req.resume_mode,
+                               analysis=analysis, checkpoint_data=checkpoint_data)
+    model_bound = plan["model_bound"]
     checkpoint_stats = checkpoint_data.get("stats", {}) if (
         checkpoint_data.get("entries") or checkpoint_data.get("stats", {}).get("total")
     ) else {}
-    checkpoint_model = str(checkpoint_data.get("model") or "")
     checkpoint_model_match = bool(checkpoint_stats) and checkpoint_model == selected_model
     warnings = []
     provider_name = "ollama" if selected_model.startswith("ollama:") else "api"
@@ -106,12 +116,13 @@ def preflight(req: PreflightRequest):
         warnings.append("API 模型只验证了配置状态；预检不会发送推理请求，也不会产生模型用量。")
     if req.execution_profile == "custom":
         warnings.append("自定义参数未经过完整基准验证，请在正式翻译前先用样本测试。")
-    if checkpoint_stats and not checkpoint_model_match:
-        warnings.append(
-            f"已有进度使用 {checkpoint_model or '其他模型'}。切换到 {selected_model} 后会重新校验，部分自动译文可能重新翻译。"
-        )
+    if checkpoint_stats and not checkpoint_model_match and checkpoint_model != "incremental":
+        warnings.append(f"原模型为 {checkpoint_model or '其他模型'}，本次按 {selected_model} 重新校验。")
+    if plan["retranslate"]:
+        warnings.append(f"本次会重新翻译 {plan['retranslate']} 条，手改内容将保留。")
     return {
         "ok": not any("不可用" in warning for warning in warnings),
+        "plan": plan,
         "file": {
             "path": req.file_path,
             "total_entries": int(analysis.get("total_items", 0) or 0),

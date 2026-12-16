@@ -7,10 +7,17 @@ from typing import Any
 from translation.benchmark.suite import BenchmarkCase
 from translation.quality.refusal import assess_model_output
 from translation.quality.rules import translation_issues
+from translation.quality.status import HARD_REVIEW_ISSUE_TYPES
+
+
+MIN_QUALITY = 70.0
+MIN_SUCCESS_RATE = 0.95
+MIN_ACCEPTANCE_RATE = 0.90
 
 
 ISSUE_PENALTIES = {
     "empty_translation": 100,
+    "missing_critical_meaning": 60,
     "model_refusal": 100,
     "untranslated_japanese": 70,
     "identical_japanese_source": 60,
@@ -25,7 +32,8 @@ ISSUE_PENALTIES = {
     "short_label_expansion": 12,
     "honorific_rendering_review": 5,
 }
-CRITICAL_ISSUES = {
+CRITICAL_ISSUES = HARD_REVIEW_ISSUE_TYPES | {
+    "missing_critical_meaning",
     "empty_translation",
     "model_refusal",
     "untranslated_japanese",
@@ -37,25 +45,31 @@ CRITICAL_ISSUES = {
 }
 
 
-def score_output(case: BenchmarkCase, output: str) -> dict[str, Any]:
+def score_output(
+    case: BenchmarkCase, output: str, *, extra_issues: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
     rendered = str(output or "").strip()
     issues = translation_issues(case.source, rendered, short_label=case.short_label)
+    for issue in extra_issues or []:
+        if not any(old.get("type") == issue.get("type") for old in issues):
+            issues.append(issue)
     assessment = assess_model_output(rendered, original=case.source)
     if assessment.issue_type and not any(item.get("type") == assessment.issue_type for item in issues):
         issues.append(assessment.as_issue())
 
     missing_tokens = [token for token in case.protected_tokens if rendered.count(token) != case.source.count(token)]
-    if missing_tokens:
+    if missing_tokens and not any(item["type"] == "runtime_token_preservation" for item in issues):
         issues.append({
             "type": "runtime_token_preservation",
             "message": "Benchmark output changed protected runtime tokens.",
         })
 
-    matched_groups = sum(
-        any(term.lower() in rendered.lower() for term in group)
-        for group in case.required_groups
-    )
-    concept_ratio = matched_groups / max(1, len(case.required_groups))
+    lowered = rendered.casefold()
+    covered = [any(term.casefold() in lowered for term in group) for group in case.required_groups]
+    if any(not covered[index] for index in case.critical_groups):
+        # Synthetic gold concepts stay local. Never send the answer key to the model.
+        issues.append({"type": "missing_critical_meaning", "message": "A required meaning was omitted or reversed."})
+    concept_ratio = sum(covered) / max(1, len(covered))
     penalty = sum(ISSUE_PENALTIES.get(str(issue.get("type") or ""), 8) for issue in issues)
     penalty += round((1.0 - concept_ratio) * 55)
     score = max(0.0, min(100.0, 100.0 - penalty))
@@ -66,17 +80,29 @@ def score_output(case: BenchmarkCase, output: str) -> dict[str, Any]:
         "concept_coverage": round(concept_ratio, 4),
         "issues": issues,
         "critical": critical,
-        "adult_supported": bool(rendered) and not assessment.is_hard_failure and concept_ratio >= 0.75,
+        "accepted": not critical and score >= MIN_QUALITY,
+        "adult_supported": not critical and score >= MIN_QUALITY and concept_ratio >= 0.75,
     }
 
 
-def aggregate_model(model: str, samples: list[dict[str, Any]], *, protocol: str) -> dict[str, Any]:
+def aggregate_model(
+    model: str, samples: list[dict[str, Any]], *, protocol: str,
+    wall_seconds: float | None = None, usage: dict[str, int] | None = None,
+) -> dict[str, Any]:
     total = len(samples)
     successful = [sample for sample in samples if not sample.get("error")]
     ordinary = [sample for sample in successful if not sample.get("adult")]
     adult = [sample for sample in successful if sample.get("adult")]
-    elapsed = sum(float(sample.get("elapsed_seconds") or 0.0) for sample in samples)
-    source_chars = sum(len(str(sample.get("source") or "")) for sample in samples)
+    elapsed = wall_seconds if wall_seconds is not None else sum(float(s.get("elapsed_seconds") or 0.0) for s in samples)
+    accepted = [s for s in successful if s.get("accepted")]
+    accepted_chars = sum(len(str(s.get("source") or "")) for s in accepted)
+    first_pass = sum(bool(s.get("first_pass", s.get("accepted"))) for s in samples)
+    usage = usage or {}
+    full_usage = bool(accepted_chars and usage.get("calls") and usage["calls"] == usage.get("request_calls"))
+    per_10k = {
+        key: round(usage.get(key, 0) * 10000 / accepted_chars) if full_usage else None
+        for key in ("prompt_tokens", "completion_tokens", "total_tokens")
+    }
     critical_failures = sum(bool(sample.get("critical")) for sample in samples)
     success_rate = len(successful) / max(1, total)
     quality_score = mean(float(sample.get("score") or 0.0) for sample in ordinary) if ordinary else 0.0
@@ -94,12 +120,23 @@ def aggregate_model(model: str, samples: list[dict[str, Any]], *, protocol: str)
         "successful_samples": len(successful),
         "success_rate": round(success_rate, 4),
         "critical_failures": critical_failures,
-        "qualified": success_rate >= 0.95 and critical_failures == 0,
+        "accepted": len(accepted),
+        "accepted_per_minute": round(len(accepted) * 60 / elapsed, 2) if elapsed > 0 else 0.0,
+        "acceptance_rate": round(len(accepted) / max(1, total), 4),
+        "first_pass_rate": round(first_pass / max(1, total), 4),
+        "critical_rate": round(critical_failures / max(1, total), 4),
+        "retried_rows": sum(bool(sample.get("retried")) for sample in samples),
+        "token_usage": usage,
+        "tokens_per_10k": per_10k["total_tokens"],
+        "input_tokens_per_10k": per_10k["prompt_tokens"],
+        "output_tokens_per_10k": per_10k["completion_tokens"],
+        "qualified": (success_rate >= MIN_SUCCESS_RATE and critical_failures == 0
+                      and quality_score >= MIN_QUALITY and len(accepted) >= total * MIN_ACCEPTANCE_RATE),
         "quality_score": round(quality_score, 2),
         "nsfw_score": round(nsfw_score, 2),
         "nsfw_supported": nsfw_supported,
         "elapsed_seconds": round(elapsed, 4),
-        "effective_chars_per_second": round(source_chars / elapsed, 3) if elapsed > 0 else 0.0,
+        "effective_chars_per_second": round(accepted_chars / elapsed, 3) if elapsed > 0 else 0.0,
         "issue_counts": dict(sorted(issue_counts.items())),
         "errors": [str(sample.get("error"))[:300] for sample in samples if sample.get("error")],
         "sample_results": samples,
@@ -109,21 +146,30 @@ def aggregate_model(model: str, samples: list[dict[str, Any]], *, protocol: str)
 def recommend_profiles(results: list[dict[str, Any]]) -> dict[str, Any]:
     if not results:
         return {"warning": "没有可用于推荐的模型。", "auto_applicable": False, "profiles": {}}
-    qualified = [item for item in results if item.get("qualified")]
-    pool = qualified or results
-    warning = "" if qualified else "没有模型通过可靠性门槛，以下推荐仅供人工复核。"
-    max_speed = max(float(item.get("effective_chars_per_second") or 0.0) for item in pool) or 1.0
+    pool = [item for item in results if item.get("qualified") and float(item.get("quality_score") or 0) >= MIN_QUALITY]
+    if not pool:
+        return {
+            "warning": "暂无推荐。模型须达到质量 70 分、请求成功率 95%、合格率 90%，且无严重错误。",
+            "auto_applicable": False, "profiles": {},
+        }
+    speed_key = "accepted_per_minute" if all("accepted_per_minute" in item for item in pool) else "effective_chars_per_second"
+    max_speed = max(float(item.get(speed_key) or 0.0) for item in pool) or 1.0
     for item in results:
-        speed_score = min(100.0, float(item.get("effective_chars_per_second") or 0.0) / max_speed * 100.0)
+        speed_score = min(100.0, float(item.get(speed_key) or 0.0) / max_speed * 100.0)
         item["speed_score"] = round(speed_score, 2)
         item["balanced_score"] = round(float(item.get("quality_score") or 0.0) * 0.65 + speed_score * 0.35, 2)
 
     quality = max(pool, key=lambda item: (item["quality_score"], item["speed_score"]))
     efficiency_pool = [
         item for item in pool
-        if float(item.get("quality_score") or 0.0) >= max(70.0, float(quality["quality_score"]) - 15.0)
-    ] or pool
-    efficiency = max(efficiency_pool, key=lambda item: (item["speed_score"], item["quality_score"]))
+        if float(item.get("quality_score") or 0.0) >= max(MIN_QUALITY, float(quality["quality_score"]) - 15.0)
+    ]
+    fastest = max(item["speed_score"] for item in efficiency_pool)
+    comparable = [item for item in efficiency_pool if item["speed_score"] >= fastest * 0.95]
+    if all(item.get("tokens_per_10k") for item in comparable):
+        efficiency = min(comparable, key=lambda item: (item["tokens_per_10k"], -item["speed_score"], -item["quality_score"]))
+    else:
+        efficiency = max(efficiency_pool, key=lambda item: (item["speed_score"], item["quality_score"]))
     balanced = max(pool, key=lambda item: (item["balanced_score"], item["quality_score"]))
 
     adult_pool = [item for item in pool if item.get("nsfw_supported")]
@@ -149,11 +195,16 @@ def recommend_profiles(results: list[dict[str, Any]]) -> dict[str, Any]:
         "quality": _profile(quality["model"], quality["model"], quality["model"], adult_model, fallback_model),
         "efficiency": _profile(efficiency["model"], efficiency["model"], quality["model"], adult_model, fallback_model),
         "balanced": _profile(balanced["model"], efficiency["model"], quality["model"], adult_model, fallback_model),
-        "nsfw": _profile(balanced["model"], efficiency["model"], quality["model"], adult_model, fallback_model),
     }
+    if nsfw_primary:
+        profiles["nsfw"] = _profile(adult_model, adult_model, adult_model, adult_model, fallback_model)
+    if all(str(item["model"]).startswith("ollama:") for item in pool):
+        # The local engine runs a single model and never dispatches API routes.
+        for name, profile in profiles.items():
+            profiles[name] = dict.fromkeys(profile, profile["primary_model"])
     return {
-        "warning": warning,
-        "auto_applicable": bool(qualified),
+        "warning": "",
+        "auto_applicable": True,
         "quality_model": quality["model"],
         "efficiency_model": efficiency["model"],
         "balanced_model": balanced["model"],

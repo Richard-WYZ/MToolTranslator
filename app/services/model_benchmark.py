@@ -16,6 +16,7 @@ from translation.benchmark.suite import cases_for_mode
 from translation.benchmark.store import apply_strategy, load_benchmark, save_benchmark
 from translation.config import disabled_models
 from translation.models.router import configured_non_text_outputs
+from translation.usage import BudgetExceeded, normalize_budget
 
 
 BENCHMARK_ACTIVE_STATES = {"starting", "running", "stopping"}
@@ -23,7 +24,9 @@ run_benchmark = partial(run_samples, error_classifier=analyze_error)
 
 
 class ModelBenchmarkTask:
-    def __init__(self, provider: str, models: list[str], mode: str, *, task_id: str | None = None):
+    def __init__(self, provider: str, models: list[str], mode: str, *, task_id: str | None = None,
+                 budget: dict[str, Any] | None = None):
+        self.budget = normalize_budget(budget)
         self.task_id = task_id or uuid.uuid4().hex
         self.provider = provider
         self.models = list(models)
@@ -105,6 +108,7 @@ class ModelBenchmarkTask:
                     self.mode,
                     cancel_event=self._cancel_event,
                     progress_callback=self._update,
+                    **({"budget": self.budget} if self.budget else {}),
                 )
                 # Only a complete run can replace the last saved recommendation.
                 # A stop accepted during the last request also wins this check.
@@ -116,6 +120,10 @@ class ModelBenchmarkTask:
                     self.result = result
                     self.status = "completed"
                     self.completed = self.total - self.skipped
+        except BudgetExceeded as exc:
+            with self._lock:
+                self.status = "cancelled" if self._cancel_event.is_set() else "error"
+                self.error = str(exc) if self.status == "error" else ""
         except (BenchmarkCancelled, OperationCancelled):
             with self._lock:
                 self.status = "cancelled"
@@ -170,6 +178,7 @@ def start_benchmark(
     tasks: MutableMapping[str, Any],
     *,
     task_id: str | None = None,
+    budget: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     global _TASK
     if any(getattr(task, "status", "") in ACTIVE_TASK_STATES for task in tasks.values()):
@@ -181,7 +190,10 @@ def start_benchmark(
     with _LOCK:
         if _TASK and _TASK.status in BENCHMARK_ACTIVE_STATES:
             raise HTTPException(status_code=409, detail="A model benchmark is already active")
-        task = ModelBenchmarkTask(provider, selected, mode, task_id=task_id)
+        try:
+            task = ModelBenchmarkTask(provider, selected, mode, task_id=task_id, budget=budget)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         task.start()
         _TASK = task
         return _TASK.progress()
@@ -215,6 +227,11 @@ def apply_benchmark_strategy(strategy: str, tasks: MutableMapping[str, Any]) -> 
         raise HTTPException(status_code=409, detail="Benchmark result is missing, stale, or has no such strategy")
     if (recommendations or {}).get("auto_applicable") is False:
         raise HTTPException(status_code=409, detail="No model passed the reliability gate")
+    # A model may have been disabled since the last benchmark was run.
+    provider = str(stored.get("provider") or "api")
+    if provider != public_settings().get("provider", provider):
+        raise HTTPException(status_code=409, detail="当前使用的服务已切换，请切回评测时的服务再应用")
+    _validate_enabled_models(provider, list({str(value) for value in profile.values() if value}))
     settings = set_default_model_setting(str(profile["primary_model"]), tasks)
     try:
         apply_strategy(strategy)

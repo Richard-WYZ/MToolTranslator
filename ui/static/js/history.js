@@ -108,7 +108,7 @@ function mergeHistoryProjects(recovery, checkpoints, tasks) {
         item.recoverable = !item.active && Boolean(item.recoverable)
             && !["completed", "done", "exported"].includes(item.status);
         item.finished = !item.active && !item.recoverable && !item.import_only
-            && !["damaged", "missing", "interrupted"].includes(item.history_state)
+            && !["damaged", "missing", "interrupted", "conflict"].includes(item.history_state)
             && (["completed", "done", "exported"].includes(item.status) || Boolean(item.total && item.completed >= item.total));
         return item;
     }).sort(function (left, right) {
@@ -122,6 +122,8 @@ function historyStatus(item) {
     if (item.removal_interrupted) return "删除中断，可恢复剩余文件";
     if (item.history_state === "missing") return "缺少工作副本";
     if (item.history_state === "damaged") return "文件异常";
+    if (item.history_state === "conflict") return "译文有差异";
+    if (item.interruption) return "已中断";
     if (item.can_rebuild) return "译文待恢复";
     if (item.active) return item.status === "reviewing" ? "检查进行中" : item.status === "paused" ? "已暂停" : "翻译进行中";
     if (item.review_resume) return item.review_resume.quick_retry ? "重试已中断" : "AI 检查已中断";
@@ -137,13 +139,15 @@ function historyActions(item) {
         return '<button class="btn btn-secondary btn-sm" data-restore-path="' + path + '">恢复项目</button>'
             + (item.can_purge === false ? "" : '<button class="btn btn-danger-ghost btn-sm" data-purge-path="' + path + '">彻底删除</button>');
     }
-    var unavailable = item.file_exists === false || item.history_state === "damaged";
+    var unavailable = item.file_exists === false || item.history_state === "damaged" || item.history_state === "conflict";
     var buttons = [];
     if (item.review_required > 0 && !unavailable && item.output_exists !== false) {
         buttons.push('<button class="btn btn-danger-ghost btn-sm" data-open-path="' + path + '" data-history-filter="required">'
             + Number(item.review_required).toLocaleString("zh-CN") + ' 条失败</button>');
     }
-    if (item.can_rebuild) {
+    if (item.history_state === "conflict") {
+        buttons.push('<button class="btn btn-primary btn-sm" data-compare-path="' + path + '">比较两个版本</button>');
+    } else if (item.can_rebuild) {
         buttons.push('<button class="btn btn-secondary btn-sm" data-rebuild-path="' + path + '">从断点恢复译文</button>');
     } else if (unavailable) {
         if (item.can_view_output) buttons.push('<a class="btn btn-secondary btn-sm" download href="/api/history/session/backup?file_path='
@@ -151,19 +155,32 @@ function historyActions(item) {
         if (item.can_relink) buttons.push('<button class="btn btn-secondary btn-sm" data-relink-path="' + path + '">找回原文件</button>');
     } else if (item.recoverable) {
         if (item.output_exists) buttons.push('<button class="btn btn-secondary btn-sm" data-open-path="' + path + '">查看译文</button>');
-        buttons.push('<button class="btn btn-primary btn-sm" data-resume-path="' + path + '">继续翻译</button>');
+        buttons.push('<button class="btn btn-primary btn-sm" data-resume-path="' + path + '">'
+            + (item.connection_changed ? "选择新模型" : "继续翻译") + '</button>');
     } else {
         var label = item.active ? "查看进度" : item.import_only ? "打开文件" : item.review_resume ? "查看中断任务" : "查看译文";
         buttons.push('<button class="btn btn-primary btn-sm" data-open-path="' + path + '">' + label + '</button>');
     }
     var details = '<details class="history-more"><summary>更多</summary><div class="button-row">';
     if (!unavailable && !item.active) {
+        if (item.temporary_bytes) {
+            details += '<button class="btn btn-ghost btn-sm" data-clean-path="' + path
+                + '" title="只清理与已保存版本完全相同的临时副本">清理重复临时文件（' + formatSize(item.temporary_bytes) + '）</button>';
+        }
         details += '<button class="btn btn-ghost btn-sm" data-rename-history-path="' + path
             + '" data-project-name="' + escapeHtml(item.project_name || "") + '" data-project-display-name="'
             + escapeHtml(item.project_display_name || "") + '">重命名</button>';
     }
     if (!item.active) details += '<button class="btn btn-danger-ghost btn-sm" data-delete-history-path="' + path + '">移至最近删除</button>';
-    details += '</div><small class="history-source">' + escapeHtml(item.original_path || item.file_path) + '</small></details>';
+    details += '</div><small class="history-source">' + escapeHtml(item.original_path || item.file_path) + '</small>';
+    if (item.size_bytes) details += '<small>项目占用 ' + formatSize(item.size_bytes) + '</small>';
+    if (item.usage_totals?.total_tokens) details += '<small>累计翻译用量 ' + Number(item.usage_totals.total_tokens).toLocaleString("zh-CN") + ' Token</small>';
+    (item.exports || []).slice().reverse().forEach(function (record) {
+        if (!record || typeof record !== "object") return;
+        var action = {overwrite: "已覆盖原文件", save: "已另存", download: "已生成下载"}[record.action] || "已导出";
+        details += '<small>' + action + '　' + escapeHtml(record.name) + '　' + escapeHtml(formatDate(record.time)) + '</small>';
+    });
+    details += '</details>';
     return buttons.join("") + details;
 }
 
@@ -178,10 +195,10 @@ function renderHistoryProjects() {
     el("history-title").textContent = trash ? "最近删除" : "我的项目";
     var rows = projects.filter(function (item) {
         var text = [item.project_display_name, item.project_name, item.file_name, item.original_path, item.session_id,
-            item.model, historyStatus(item)].join(" ").normalize("NFKC").toLowerCase();
+            item.model, item.version_label, item.history_note, historyStatus(item)].join(" ").normalize("NFKC").toLowerCase();
         if (query && !text.includes(query)) return false;
         if (filter === "unfinished") return !item.finished;
-        if (filter === "interrupted") return Boolean(item.recoverable || item.review_resume || ["interrupted", "missing", "damaged"].includes(item.history_state));
+        if (filter === "interrupted") return Boolean(item.recoverable || item.review_resume || ["interrupted", "missing", "damaged", "conflict"].includes(item.history_state));
         if (filter === "review") return item.review_queue_size > 0 || Boolean(item.review_resume);
         if (filter === "completed") return item.finished;
         return true;
@@ -192,13 +209,14 @@ function renderHistoryProjects() {
             + (projects.length ? "没有符合筛选条件的项目" : trash ? "最近删除为空" : "导入文件后，项目和进度会保存在这里。") + '</div>';
         return;
     }
-    el("history-list").innerHTML = rows.map(function (item) {
+    function renderVersion(item) {
         var progress = item.review_resume || item;
         var total = Number(progress.total || 0), current = Number(progress.current ?? progress.completed ?? 0);
         var percent = total ? Math.min(100, Math.round(current * 100 / total)) : 0;
         var label = item.project_display_name || item.project_name || item.file_name || "未命名项目";
-        var model = item.model && item.model !== "imported" ? modelLabel(item.model) : "";
-        var info = [item.file_name === label ? "" : item.file_name, model, historyStatus(item),
+        var model = item.model && !["incremental", "imported"].includes(item.model) ? modelLabel(item.model) : "";
+        var info = [item.version_label, item.file_name === label ? "" : item.file_name, model, historyStatus(item),
+            trash && item.size_bytes ? formatSize(item.size_bytes) : "",
             (trash ? "移除于 " : "") + formatDate(trash ? item.trashed_at : item.updated_at)].filter(Boolean);
         var progressText = current.toLocaleString("zh-CN") + " / " + total.toLocaleString("zh-CN")
             + (item.review_queue_size && !item.review_resume ? " · 待检查 " + item.review_queue_size : "");
@@ -208,6 +226,20 @@ function renderHistoryProjects() {
                 + '%"></i></div><span>' + progressText + '</span></div>' : '')
             + (item.history_note && !trash ? '<small class="history-note">' + escapeHtml(item.history_note) + '</small>' : '')
             + '</div><div class="history-actions">' + historyActions(item) + '</div></article>';
+    }
+    var families = new Map();
+    rows.forEach(function (row) {
+        var id = trash ? row.file_path : row.family_id || row.file_path;
+        if (!families.has(id)) families.set(id, []);
+        families.get(id).push(row);
+    });
+    el("history-list").innerHTML = Array.from(families.values()).map(function (versions) {
+        if (versions.length === 1) return renderVersion(versions[0]);
+        var head = versions.find(function (v) { return v.active; })
+            || versions.find(function (v) { return !v.version_label || v.version_label === "增量版本"; }) || versions[0];
+        return renderVersion(head) + '<details class="version-fold"' + (query || filter !== "all" ? " open" : "") + '>'
+            + '<summary>其他版本（' + (versions.length - 1) + '）</summary>'
+            + versions.filter(function (v) { return v !== head; }).map(renderVersion).join("") + '</details>';
     }).join("");
     syncHistoryActionState();
 }
@@ -239,7 +271,11 @@ function initHistoryWorkspace() {
         var purge = event.target.closest("[data-purge-path]");
         var relink = event.target.closest("[data-relink-path]");
         var rebuild = event.target.closest("[data-rebuild-path]");
-        if (restore) changeHistoryState(restore.dataset.restorePath, "restore");
+        var compare = event.target.closest("[data-compare-path]");
+        var clean = event.target.closest("[data-clean-path]");
+        if (clean) cleanTemporaryCopies(clean.dataset.cleanPath);
+        else if (compare) showVersionDifferences(compare.dataset.comparePath, 0);
+        else if (restore) changeHistoryState(restore.dataset.restorePath, "restore");
         else if (purge) askToPurgeHistory(purge.dataset.purgePath);
         else if (relink) relinkHistorySource(relink.dataset.relinkPath);
         else if (rebuild) recoverHistoryFile(rebuild.dataset.rebuildPath);
@@ -248,6 +284,18 @@ function initHistoryWorkspace() {
         else if (open) adoptHistoryFile(open.dataset.openPath, { filter: open.dataset.historyFilter });
         else if (rename) editHistoryName(rename);
     });
+}
+
+async function cleanTemporaryCopies(path) {
+    if (historyActionIsBusy()) return;
+    state.history.deletingPaths.add(path);
+    syncHistoryActionState();
+    try {
+        var result = await API.post("/history/session/clean-temporary", {file_path: path});
+        showHistoryFeedback("已释放 " + formatSize(result.freed) + "，保留所有项目记录。");
+        await loadHistory();
+    } catch (error) { toast(error.message, "error"); }
+    finally { state.history.deletingPaths.delete(path); syncHistoryActionState(); }
 }
 
 async function adoptHistoryFile(path, options) {
@@ -276,6 +324,11 @@ async function adoptHistoryFile(path, options) {
         state.fileSize = preview.file_size || 0;
         state.projectName = item.project_display_name || item.project_name || "";
         state.reviewOnly = item.model === "imported";
+        state.incremental = item.model === "incremental";
+        state.projectModel = !state.incremental && !state.reviewOnly && item.model || "";
+        state.projectConnectionChanged = Boolean(item.connection_changed);
+        state.projectFailures = item.review_required || 0;
+        state.runMode = state.projectModel ? "saved" : state.incremental ? "remaining" : "";
         state.taskId = item.task_id || "";
         state.reopenedComplete = Boolean(!state.reviewOnly && item.finished);
         var live = item.active && item.status !== "reviewing" && state.taskId;
@@ -285,6 +338,7 @@ async function adoptHistoryFile(path, options) {
         state.totalRows = preview.total_rows || 0;
         state.hasUnexportedResult = Number(item.completed || 0) > 0;
         renderFile();
+        if (typeof renderRouteMap === "function") renderRouteMap();
         updateActionStates();
         if (live) startPolling();
         if (options.filter) await openReviewSearch({ query: "", scope: "both", filter: options.filter });
@@ -297,15 +351,13 @@ async function resumeHistory(path) {
     if (settingsTaskIsActive()) { toast("请先等待当前任务结束", "error"); return; }
     try {
         if (!(await adoptHistoryFile(path, { navigate: false }))) return;
-        var result = await API.post("/recovery/resume", { file_path: path, prompt_style: "professional" });
-        state.reopenedPartial = false;
-        state.taskId = result.task_id;
-        state.taskStatus = "running";
-        state.hasUnexportedResult = true;
-        updateActionStates();
         navigate("translate");
-        startPolling();
-        toast("已从上次进度继续翻译", "success");
+        var item = state.history.projects.find(function (p) { return sameHistoryPath(p.file_path, path); });
+        if (!item || !item.model || item.model === "incremental") return;
+        state.projectModel = item.model;
+        state.projectConnectionChanged = Boolean(item.connection_changed);
+        setRunMode(item.connection_changed ? "remaining" : "saved");
+        if (!item.connection_changed) await startTranslation();
     } catch (error) {
         if (sameHistoryPath(activeFilePath(), path)) navigate("translate");
         toast(error.message, "error");
@@ -325,6 +377,9 @@ function askToPurgeHistory(path) {
     var dialog = el("history-purge");
     state.history.purgePath = path;
     el("purge-project").textContent = item.project_display_name || item.file_name;
+    el("purge-impact").textContent = "将删除这个版本的工作副本、译文、术语和进度"
+        + (item.size_bytes ? "，约释放 " + formatSize(item.size_bytes) : "")
+        + "。其他版本、游戏原文件和另存的译文会保留。";
     dialog.returnValue = "cancel";
     dialog.showModal();
 }

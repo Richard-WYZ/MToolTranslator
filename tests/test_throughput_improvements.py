@@ -18,6 +18,7 @@ from translation.batching import (
     translate_candidate_batch_raw,
     translate_candidates_with_split,
 )
+from translation.runtime import TranslationInterrupted
 from translation.terminology import Glossary, backfill_confirmed_terms_to_outputs
 from translation.workflow import pipeline as pipeline_module
 from translation.workflow.pipeline import TranslationPipeline
@@ -441,14 +442,18 @@ def test_quota_blocked_repairs_do_not_increment_attempts(tmp_path, monkeypatch):
             return '[[0,"食べる"],[1,"奔跑"]]'
         raise QuotaExceeded()
 
-    _, entries = _translate(
-        tmp_path, monkeypatch, translate, ["食べる", "走る", "売れる", "食べない"],
-        api_default_inflight_chars_max=1,
-    )
+    with pytest.raises(TranslationInterrupted, match="额度"):
+        _translate(
+            tmp_path, monkeypatch, translate, ["食べる", "走る", "売れる", "食べない"],
+            api_default_inflight_chars_max=1,
+        )
+    path = str(tmp_path / "game.json")
+    entries = checkpoint.load_progress(path)
     assert len(calls) == 2
     assert entries[0, 0]["retry_count"] == 0
     assert entries[0, 0]["status"] == "review_required"
-    assert entries[2, 0]["issues"][0]["type"] == "api_quota_exhausted"
+    assert (2, 0) not in entries and (3, 0) not in entries
+    assert checkpoint.load_checkpoint(path)["stats"]["pending"] == 2
 
 
 def test_configuration_errors_fail_fast_for_both_transports(monkeypatch):

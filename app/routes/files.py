@@ -216,6 +216,14 @@ def create_router(
 
             review_active = active_ai_review_for_file(ai_review_tasks, file_path) is not None
         output = translation_output_state(file_path)
+        if output["ready"] and not translation_active and not review_active:
+            from app.services.versions import conflict_count
+            try:
+                conflicts = conflict_count(file_path)
+                if conflicts:
+                    output.update(ready=False, reason="conflict", conflicts=conflicts)
+            except (HTTPException, OSError, ValueError, TypeError):
+                output.update(ready=False, reason="inconsistent_checkpoint")
         return {
             **output,
             "ready": bool(output["ready"] and not translation_active and not review_active),

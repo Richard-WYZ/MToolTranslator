@@ -90,6 +90,11 @@ def session_project_info(file_path: str | Path) -> dict[str, Any]:
         "original_path": original_path,
         "session_id": session_id,
         "created_at": str(metadata.get("created_at") or ""),
+        "family_id": str(metadata.get("family_id") or session_id),
+        "version_label": str(metadata.get("version_label") or ""),
+        "parent_session": str(metadata.get("parent_session") or ""),
+        "last_export_at": str(metadata.get("last_export_at") or ""),
+        "exports": metadata.get("exports", []) if isinstance(metadata.get("exports"), list) else [],
     }
 
 
@@ -325,6 +330,9 @@ def export_mtool_json(
     if [key for key, _value in source_items] != [key for key, _value in output_items]:
         raise HTTPException(status_code=409, detail="Translated output keys or key order do not match the source")
 
+    from app.services.versions import require_consistent_output
+    require_consistent_output(source_path, output_items)
+
     metadata = load_session_metadata(source_path)
     if not metadata:
         metadata = {
@@ -395,6 +403,12 @@ def export_mtool_json(
         export_path = translated_output_path
 
     metadata["last_exported_sha256"] = output_hash
+    metadata["last_export_at"] = datetime.now(timezone.utc).isoformat()
+    exports = metadata.get("exports", [])
+    metadata["exports"] = (exports[-9:] if isinstance(exports, list) else []) + [{
+        "time": metadata["last_export_at"], "name": Path(export_path).name,
+        "action": "overwrite" if overwrite_original else "save" if output_path or output_dir else "download",
+    }]
     save_session_metadata(source_path, metadata)
 
     return {

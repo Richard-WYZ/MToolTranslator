@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from functools import partial
 from typing import Any, Callable, TYPE_CHECKING
 
 from translation.config import fallback_chunk_strategy, fallback_models, system_prompts
@@ -62,6 +63,12 @@ def pollution_issues_for_pipeline(
     )
 
 
+def fallback_models_for_pipeline(pipeline: TranslationPipeline) -> list[str]:
+    # Saved fallback chains may belong to another connection. Explicit
+    # profiles already route their approved repair models at the batch level.
+    return [] if pipeline._batch_config_override is not None else fallback_models()
+
+
 def fallback_translate_for_pipeline(
     pipeline: TranslationPipeline,
     protected_text: str,
@@ -77,13 +84,16 @@ def fallback_translate_for_pipeline(
     is_refusal_func: Callable[..., bool],
     primary_failed: bool = False,
 ) -> str:
+    allowed = fallback_models_for_pipeline(pipeline)
+    if pipeline._batch_config_override is not None:
+        retry_with_fallback_func = partial(retry_with_fallback_func, fallback_models=allowed)
     return fallback_translate_func(
         model=pipeline.model,
         protected_text=protected_text,
         system_prompt=pipeline.system_prompt,
         prompt_style=pipeline.prompt_style,
         system_prompts=system_prompts(),
-        fallback_models=fallback_models(),
+        fallback_models=allowed,
         chunk_strategy=fallback_chunk_strategy(),
         file_path=file_path,
         row_idx=row_idx,

@@ -8,6 +8,7 @@ import uvicorn
 from fastapi import FastAPI
 from fastapi.staticfiles import StaticFiles
 
+from app import app_version
 from app.bootstrap import initialize_runtime_environment
 
 initialize_runtime_environment()
@@ -38,7 +39,7 @@ BUNDLE_DIR = bundled_base_dir()
 UPLOAD_DIR = upload_dir()
 UPLOAD_DIR.mkdir(exist_ok=True)
 
-app = FastAPI(title="MTool 汉化工具")
+app = FastAPI(title="MTool 汉化工具", version=app_version())
 app.mount("/static", StaticFiles(directory=str(BUNDLE_DIR / "ui" / "static")), name="static")
 
 app.include_router(create_core_router(bundle_dir=BUNDLE_DIR))

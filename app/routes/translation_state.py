@@ -11,6 +11,7 @@ from urllib.parse import quote
 from fastapi import APIRouter, HTTPException, Query, Response
 
 from app.schemas import CleanupRequest, HistoryProjectNameRequest, RecoveryResumeRequest
+from app.schemas.requests import ReconcileRequest, VersionRequest
 from app.services import history
 from app.services.files import (
     require_mtool_json_file,
@@ -19,7 +20,7 @@ from app.services.files import (
     translation_output_state,
     update_session_project_name,
 )
-from app.services.translation_task_service import start_translation_task
+from app.services.translation_task_service import saved_execution_profile, start_translation_task
 from app.services.translation_tasks import BatchTranslationManager, TranslationTask
 from app.services.task_coordinator import (
     AI_REVIEW_ACTIVE_STATUSES as _ACTIVE_AI_REVIEW_STATUSES,
@@ -344,9 +345,63 @@ def create_router(
     def trash_history_project(req: HistoryProjectNameRequest):
         return change_trash(req, True)
 
+    @router.get("/api/history/differences")
+    def compare_versions(file_path: str, offset: int = Query(0, ge=0)):
+        from app.services.versions import compare_output
+        with idle_project(file_path) as path:
+            history.require_internal_files(path, upload_dir)
+            return compare_output(path, offset)
+
+    @router.get("/api/history/matches")
+    def suggest_previous_versions(file_path: str):
+        from app.services.incremental import suggestions
+        path = history.require_project(file_path, upload_dir, tasks)
+        history.require_internal_files(path, upload_dir)
+        return {"matches": suggestions(upload_dir, path) if upload_dir else []}
+
+    def inherit_version(req: VersionRequest, *, apply: bool):
+        from app.services.incremental import compare_or_inherit
+        if not upload_dir:
+            raise HTTPException(400, "请从项目历史选择程序管理的版本")
+        try:
+            with idle_project(req.file_path) as path, idle_project(req.previous_path) as previous:
+                for project in (path, previous):
+                    history.require_internal_files(project, upload_dir)
+                return compare_or_inherit(path, previous, apply=apply, revision=req.revision)
+        except (ValueError, TypeError, KeyError) as exc:
+            raise HTTPException(409, "无法完整读取旧项目，请检查原文、译文和术语表") from exc
+
+    @router.post("/api/history/compare")
+    def compare_projects(req: VersionRequest):
+        return inherit_version(req, apply=False)
+
+    @router.post("/api/history/inherit")
+    def inherit_project(req: VersionRequest):
+        return inherit_version(req, apply=True)
+
+    @router.post("/api/history/reconcile")
+    def reconcile_versions(req: ReconcileRequest):
+        from app.services.review import _project_lock
+        from app.services.versions import reconcile_output
+        if not upload_dir:
+            raise HTTPException(400, "只能恢复程序管理的项目")
+        with idle_project(req.file_path) as path, _project_lock(path):
+            history.require_internal_files(path, upload_dir)
+            return reconcile_output(path, req.choice, req.revision)
+
     @router.post("/api/history/session/restore")
     def restore_history_project(req: HistoryProjectNameRequest):
         return change_trash(req, False)
+
+    @router.post("/api/history/session/clean-temporary")
+    def clean_temporary(req: HistoryProjectNameRequest):
+        with idle_project(req.file_path) as path:
+            total = 0
+            for copy in history.temporary_copies(path, upload_dir):
+                size = copy.stat().st_size
+                copy.unlink()
+                total += size
+            return {"ok": True, "freed": total}
 
     @router.put("/api/history/session/name")
     def rename_history_project(req: HistoryProjectNameRequest):
@@ -468,6 +523,8 @@ def create_router(
             raise HTTPException(409, "断点读取失败，项目文件已保留") from exc
         if not cp.get("entries") and not cp.get("stats", {}).get("total"):
             raise HTTPException(409, "断点没有可恢复的进度，请打开项目重新检查")
+        if cp.get("model") == "incremental":
+            raise HTTPException(409, "已继承旧译，请从翻译页选择本次使用的模型")
         if cp.get("model") == "imported":
             raise HTTPException(409, "这是已有译文的复核项目，请在原文与译文中继续")
         require_mtool_json_file(req.file_path)
@@ -481,12 +538,7 @@ def create_router(
         profile_name = req.execution_profile
         profile_options = dict(req.profile_options or {})
         if not profile_name:
-            saved_batch = (cp.get("model_configuration", {}) or {}).get("batch_translation")
-            if isinstance(saved_batch, dict) and saved_batch:
-                profile_name = "checkpoint"
-                profile_options = {"batch_translation": saved_batch}
-            else:
-                profile_name = "single_model" if str(model).startswith("api:") else "local"
+            profile_name, profile_options = saved_execution_profile(cp, model)
         return start_translation_task(
             tasks,
             file_path=req.file_path,
@@ -496,6 +548,8 @@ def create_router(
             translate_columns=[1],
             execution_profile=profile_name,
             profile_options=profile_options,
+            resume_mode="remaining" if req.resume_mode == "auto" and not cp.get("resume_schema") else req.resume_mode,
+            budget=req.budget,
             ai_review_tasks=ai_review_tasks,
         )
 

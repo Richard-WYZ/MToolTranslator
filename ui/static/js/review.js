@@ -130,7 +130,7 @@ function captureReviewDraft(fromInput) {
     var key = reviewDraftKey(path, row), draft = reviewDrafts.get(key);
     // Inspecting a cached draft after a restart must never write it back
     // before the server's current source and translation have been read.
-    if (draft?.recovered && fromInput !== true) return null;
+    if (draft?.conflict || draft?.recovered && fromInput !== true) return null;
     if (draft && fromInput === true) draft.recovered = false;
     if (editorMatchesSavedText() && !draft?.saving) {
         if (draft && !draft.conflict && typeof draft.base_text === "string") {
@@ -149,6 +149,35 @@ function captureReviewDraft(fromInput) {
     reviewDraftTouched.add(key);
     persistReviewDrafts();
     return draft;
+}
+
+async function presentReviewConflict(draft) {
+    var key = reviewDraftKey(draft.path, draft.row);
+    var review = state.review;
+    if (reviewDrafts.has(key) && reviewDrafts.get(key) !== draft) draft = reviewDrafts.get(key);
+    draft.recovered = true;
+    draft.conflict = true;
+    draft.deferred = false;
+    draft.needsReload = true;
+    reviewDrafts.set(key, draft);
+    reviewDraftTouched.add(key);
+    persistReviewDrafts();
+    try {
+        var fresh = await API.get("/review?file_path=" + encodeURIComponent(draft.path) + "&row=" + draft.row);
+        if (review !== state.review || draft.path !== activeFilePath() || reviewDrafts.get(key) !== draft) return;
+        if (fresh.row !== draft.row || !fresh.columns?.length) throw new Error("条目已变化，请重新加载");
+        draft.needsReload = false;
+        var index = review.items.findIndex(function (item) { return item.row === draft.row; });
+        if (index >= 0) review.items[index] = fresh;
+        setReviewRowSelected(draft.row, false);
+        renderReviewQueue(true);
+        if (review.editorRow === draft.row) {
+            renderReviewEditor(fresh);
+            el("draft-conflict").scrollIntoView?.({block: "nearest"});
+        }
+    } catch (error) {
+        if (review === state.review) reviewSaveNote("已保留本机草稿，重新打开此条可读取最新译文", true);
+    }
 }
 
 async function saveReviewDraftEntry(draft) {
@@ -181,6 +210,7 @@ async function saveReviewDraftEntry(draft) {
                     column.review_reasons = [];
                     column.reason_labels = [];
                     column.ai_review = {};
+                    if (state.review.editorRow === draft.row) el("editor-sample").hidden = true;
                     column.is_refusal = false;
                     if (state.review.selectedRows.has(draft.row)) state.review.selectedItems.set(draft.row, item);
                     renderReviewQueue(true);
@@ -188,6 +218,7 @@ async function saveReviewDraftEntry(draft) {
                 if (activeFilePath() === draft.path) {
                     state.hasUnexportedResult = true;
                     state.exportReady = true;
+                    if ("undo_batch" in result) state.review.undoBatch = result.undo_batch;
                     if (result.stats) renderReviewStats(result.stats);
                     if (result.filter_counts) renderReviewFilters(result.filter_counts);
                     if (typeof updateActionStates === "function") updateActionStates();
@@ -209,6 +240,10 @@ async function saveReviewDraftEntry(draft) {
                 }
                 return true;
             } catch (error) {
+                if (error.httpStatus === 409) {
+                    await presentReviewConflict(draft);
+                    return false;
+                }
                 draft.error = error.message || "保存失败";
                 if (state.review.editorFilePath === draft.path && state.review.editorRow === draft.row) {
                     reviewSaveNote("草稿保存失败，编辑仍保留在本机。点击“保存草稿”重试：" + draft.error, true);
@@ -319,7 +354,7 @@ function showTargetMatches() {
 function renderReviewFilters(counts) {
     var extra = "";
     all("#review-filters [data-filter]").forEach(function (button) {
-        var active = button.dataset.filter === state.review.filter;
+        var active = !state.review.selectionOnly && button.dataset.filter === state.review.filter;
         button.classList.toggle("active", active);
         button.setAttribute("aria-pressed", String(active));
         if (!button.closest("#review-more")) return;
@@ -349,7 +384,9 @@ async function openReviewSearch(options) {
     var query = String(options.query == null ? el("review-search").value : options.query).trim();
     var scope = options.scope || el("review-search-scope").value || "both";
     if (!await flushReviewDraft() || path !== activeFilePath()) return;
+    state.review.selectionOnly = false;
     state.review.query = query;
+    state.review.selectionUnverified = Boolean(state.review.selectedRows.size);
     state.review.searchScope = scope;
     if (options.filter) state.review.filter = options.filter;
     state.review.selectedRow = null;
@@ -390,16 +427,29 @@ function recoveredDrafts() {
     });
 }
 
+function currentReviewConflict() {
+    var draft = reviewDrafts.get(reviewDraftKey(activeFilePath(), state.review.editorRow));
+    return draft?.conflict ? draft : null;
+}
+
 function renderDraftRecovery() {
-    var drafts = recoveredDrafts();
-    var current = drafts.find(function (draft) { return draft.row === state.review.editorRow; });
+    var drafts = recoveredDrafts(), current = currentReviewConflict();
+    var busy = reviewActionIsBusy() || aiReviewIsActive();
     el("review-recovery").hidden = !drafts.length;
     el("review-recovery-message").textContent = drafts.length + " 份本机草稿待处理，尚未写回项目";
-    el("btn-find-draft").hidden = Boolean(current && drafts.length === 1);
-    el("draft-conflict").hidden = !current?.conflict;
-    el("draft-conflict-text").textContent = current?.conflict ? current.text : "";
-    el("btn-use-draft").disabled = !current || current.original !== state.review.editorSource
-        || !current.text.trim() || reviewActionIsBusy() || aiReviewIsActive();
+    el("btn-find-draft").hidden = Boolean(drafts.length === 1 && !drafts[0].deferred && drafts[0].row === state.review.editorRow);
+    el("draft-conflict").hidden = !current || current.deferred;
+    el("draft-conflict-text").textContent = current?.text || "";
+    el("draft-conflict-live").textContent = current?.needsReload ? "正在读取项目译文…" : state.review.editorSavedText || "（空）";
+    el("draft-conflict-title").textContent = current && current.original !== state.review.editorSource
+        ? "原文已变化，请先核对条目" : "译文已变化，你的草稿仍保留在本机";
+    el("btn-use-draft").disabled = !current || current.needsReload || current.original !== state.review.editorSource
+        || !current.text.trim() || busy;
+    el("btn-dismiss-draft").disabled = busy || Boolean(current?.needsReload);
+    el("editor-target").readOnly = Boolean(current || busy);
+    ["btn-review-accept", "btn-review-draft", "btn-review-preserve"].forEach(function (id) {
+        el(id).disabled = Boolean(current || busy);
+    });
 }
 
 async function resolveDraftConflict(useDraft) {
@@ -408,9 +458,9 @@ async function resolveDraftConflict(useDraft) {
     var draft = reviewDrafts.get(key);
     if (!draft?.conflict) return;
     if (useDraft) {
-        if (draft.original !== state.review.editorSource || !draft.text.trim()) return;
+        if (draft.needsReload || draft.original !== state.review.editorSource || !draft.text.trim()) return;
         el("editor-target").value = draft.text;
-        await saveReview("draft");
+        await saveReview("draft", true);
     } else {
         reviewDrafts.delete(key);
         reviewDraftTouched.add(key);
@@ -420,12 +470,38 @@ async function resolveDraftConflict(useDraft) {
     }
 }
 
+function useReferenceDraft(id) {
+    if (reviewActionIsBusy() || aiReviewIsActive() || currentReviewConflict()) return;
+    var text = el(id).textContent;
+    if (!text || !editorMatchesSavedText()) return;
+    el("editor-target").value = text;
+    el("editor-target").focus();
+    scheduleReviewDraft();
+}
+
 function initReviewWorkspace() {
+    initReviewDelivery();
+    el("btn-use-proposal").addEventListener("click", function () { useReferenceDraft("editor-sample-proposal"); });
+    el("btn-use-reference").addEventListener("click", function () { useReferenceDraft("editor-reference-translation"); });
+    el("btn-select-visible").addEventListener("click", keepVisibleSelection);
+    el("review-selected-count").addEventListener("click", toggleSelectionView);
+    el("btn-review-selected").addEventListener("click", toggleSelectionView);
+    el("btn-batch-undo").addEventListener("click", undoBatchAccept);
+    el("btn-postpone-draft").addEventListener("click", function () {
+        var draft = currentReviewConflict();
+        if (!draft) return;
+        draft.deferred = true;
+        renderDraftRecovery();
+        reviewSaveNote("草稿已暂存，可从上方定位或切换其他条目");
+        if (!el("btn-review-entry-next").disabled) moveReviewEntry(1);
+        else if (!el("btn-review-entry-prev").disabled) moveReviewEntry(-1);
+    });
     el("btn-use-draft").addEventListener("click", function () { resolveDraftConflict(true); });
     el("btn-dismiss-draft").addEventListener("click", function () { resolveDraftConflict(false); });
     el("btn-find-draft").addEventListener("click", async function () {
-        var draft = recoveredDrafts().find(function (item) { return item.row !== state.review.editorRow; });
+        var draft = recoveredDrafts().find(function (item) { return item.row !== state.review.editorRow || item.deferred; });
         if (!draft) return;
+        draft.deferred = false;
         await openReviewSearch({query: "", scope: "both", filter: "all"});
         if (draft.path === activeFilePath()) await jumpToReviewRow(draft.row);
     });
@@ -510,6 +586,8 @@ function setReviewActionBusy(kind, buttonId) {
         ai_test: "正在测试成人内容兼容性…",
         save: "正在保存当前译文…",
         batch_save: "正在确认所选译文…",
+        batch_undo: "正在撤销批量确认…",
+        estimate: "正在统计检查用量…",
         export: "正在导出当前结果…",
     };
     workspace.setAttribute("aria-busy", kind ? "true" : "false");
@@ -517,7 +595,7 @@ function setReviewActionBusy(kind, buttonId) {
     if (kind) el("review-busy-label").textContent = labels[kind] || "正在处理复核操作…";
     el("editor-target").readOnly = Boolean(kind || aiReviewIsActive());
     all("button, input, select", workspace).forEach(function (node) {
-        if (node.closest("#review-busy-overlay") || node.id === "btn-stop-ai-test") return;
+        if (node.closest("#review-busy-overlay, #review-permission") || node.id === "btn-stop-ai-test") return;
         if (kind) {
             if (!node.hasAttribute("data-review-busy-disabled")) node.dataset.reviewBusyDisabled = node.disabled ? "1" : "0";
             node.disabled = true;
@@ -580,7 +658,8 @@ function renderReviewStats(stats) {
     el("review-count-all").textContent = Number(stats.total || 0).toLocaleString("zh-CN");
     el("review-count-required").textContent = Number(stats.required_review || 0).toLocaleString("zh-CN");
     el("review-count-advisory").textContent = Number(stats.advisory_review || 0).toLocaleString("zh-CN");
-    el("review-count-translated").textContent = Number(stats.confirmed_translation || 0).toLocaleString("zh-CN");
+    el("review-count-edits").textContent = Number(stats.my_edits || 0).toLocaleString("zh-CN");
+    el("review-count-translated").textContent = Number(stats.done ?? stats.confirmed_translation ?? 0).toLocaleString("zh-CN");
     el("nav-review-count").hidden = !stats.required_review;
     el("nav-review-count").textContent = stats.required_review || 0;
     if (!el("result-summary").hidden && typeof renderResultMetrics === "function") {
@@ -589,27 +668,41 @@ function renderReviewStats(stats) {
     }
 }
 
+function reviewModelLabel(model) {
+    if (model.startsWith("ollama:")) {
+        var entry = (state.models || []).find(function (item) { return (item.id || item.name) === model; });
+        var cloud = typeof isCloudOllama === "function" && entry ? isCloudOllama(entry) : /[:-]cloud$/i.test(model);
+        var kind = cloud ? "Ollama 云端" : "Ollama";
+        return kind + " · " + modelLabel(model);
+    }
+    return (typeof activeApiProviderName === "function" ? activeApiProviderName() : "API") + " · " + modelLabel(model);
+}
+
 function populateAIReviewModels() {
     var savedAutoRetry = localStorage.getItem("lgt.aiAutoRetry");
     if (savedAutoRetry !== null) el("ai-auto-retry").checked = savedAutoRetry !== "0";
-    var models = (state.models || []).map(function (item) { return item.id || item.name || ""; }).filter(Boolean);
-    var retry = el("retry-model"), preferred = state.review.retryModel || selectedModel();
-    retry.innerHTML = '<option value="deterministic:repair">仅本机修复</option>' + models.map(function (model) {
-        return '<option value="' + escapeHtml(model) + '">' + (model.startsWith("ollama:") ? "本地 · " : "API · ") + escapeHtml(modelLabel(model)) + "</option>";
+    var models = (state.models || []).filter(function (item) { return item.enabled !== false; })
+        .map(function (item) { return item.id || item.name || ""; }).filter(Boolean);
+    var retry = el("retry-model");
+    var preferred = state.review.retryModel || (state.projectConnectionChanged || state.reviewOnly
+        ? "deterministic:repair" : state.projectModel || selectedModel());
+    var options = models.map(function (model) {
+        return '<option value="' + escapeHtml(model) + '">' + escapeHtml(reviewModelLabel(model)) + "</option>";
     }).join("");
+    retry.innerHTML = '<option value="deterministic:repair">仅本机修复</option>' + options;
     retry.value = models.includes(preferred) ? preferred : "deterministic:repair";
-    renderRetryControls();
     [
-        ["ai-review-model", "自动选择（推荐）"],
-        ["ai-verifier-model", "自动选择不同模型"],
-        ["ai-sensitive-model", "自动选择已测试模型"],
+        ["ai-review-model", "优先项目模型"],
+        ["ai-verifier-model", "沿用复核模型"],
+        ["ai-sensitive-model", "优先已测试的复核模型"],
     ].forEach(function (config) {
         var select = el(config[0]);
-        var saved = localStorage.getItem("lgt." + config[0]) || select.value || "auto";
-        select.innerHTML = '<option value="auto">' + config[1] + "</option>"
-            + models.map(function (model) { return '<option value="' + escapeHtml(model) + '">' + escapeHtml(modelLabel(model)) + "</option>"; }).join("");
+        var saved = state.review.modelChoices?.[config[0]] || "auto";
+        select.innerHTML = '<option value="auto">' + config[1] + "</option>" + options;
         select.value = models.includes(saved) ? saved : "auto";
     });
+    updateReviewDeliveryHint();
+    renderRetryControls();
 }
 
 function canRefreshReviewList() {
@@ -636,13 +729,15 @@ async function loadReviewList(offset, background) {
     el("btn-review-next").disabled = true;
     var payload;
     try {
-        payload = await API.get(
-            "/review/list?file_path=" + encodeURIComponent(path)
+        var url = "/review/list?file_path=" + encodeURIComponent(path)
             + "&offset=" + requestedOffset
             + "&limit=" + state.review.limit
-            + "&filter=" + encodeURIComponent(requestedFilter) + reviewSearchParams(),
-            { signal: controller.signal }
-        );
+            + "&filter=" + encodeURIComponent(requestedFilter) + reviewSearchParams();
+        var selected = Array.from(state.review.selectedRows);
+        if (state.review.selectionOnly && !selected.length) state.review.selectionOnly = false;
+        if (state.review.selectionOnly) url += "&selected_only=true";
+        payload = selected.length ? await API.post(url, selected, { signal: controller.signal })
+            : await API.get(url, { signal: controller.signal });
     } catch (error) {
         if (error && error.name === "AbortError") return;
         throw error;
@@ -659,6 +754,21 @@ async function loadReviewList(offset, background) {
     // Typing or navigating may have started while this automatic request was in flight.
     if (background && !canRefreshReviewList()) return;
     state.review.refreshAfterDraft = false;
+    state.review.selectionUnverified = false;
+    state.review.undoBatch = payload.undo_batch || "";
+    state.review.outsideSelection = new Set(payload.outside_selection || []);
+    if (payload.valid_selection) {
+        var valid = new Set(payload.valid_selection);
+        selected.forEach(function (row) {
+            if (valid.has(row)) return;
+            state.review.selectedRows.delete(row);
+            state.review.selectedItems.delete(row);
+        });
+    }
+    if (state.review.selectionOnly && !state.review.selectedRows.size) {
+        state.review.selectionOnly = false;
+        return loadReviewList(0);
+    }
     renderReviewFilters(payload.filter_counts);
     state.review.retryTotal = Number(payload.retry_total || 0);
     state.review.items = payload.items || [];
@@ -704,7 +814,13 @@ function reviewItemIsSelectable(item) {
 function resetReviewSelection(filePath) {
     state.review.selectedRows.clear();
     state.review.selectedItems.clear();
+    state.review.selectionUnverified = false;
+    state.review.selectionOnly = false;
+    state.review.outsideSelection = new Set();
+    state.review.undoBatch = "";
+    state.review.modelChoices = {};
     state.review.selectionFilePath = filePath || "";
+    el("review-delivery").hidden = true;
     renderReviewSelectionControls();
 }
 
@@ -733,8 +849,41 @@ function toggleCurrentReviewPage(selected) {
 function clearReviewSelection() {
     state.review.selectedRows.clear();
     state.review.selectedItems.clear();
+    state.review.outsideSelection = new Set();
+    state.review.selectionUnverified = false;
+    var showing = state.review.selectionOnly;
+    state.review.selectionOnly = false;
+    if (showing && !reviewActionIsBusy()) loadReviewList(0).catch(function (error) { toast(error.message, "error"); });
     all("[data-review-check]").forEach(function (node) { node.checked = false; });
     renderReviewSelectionControls();
+}
+
+function hiddenReviewSelection() {
+    if (state.review.selectionOnly) return 0;
+    var count = 0;
+    state.review.outsideSelection?.forEach(function (row) { if (state.review.selectedRows.has(row)) count++; });
+    return count;
+}
+
+function selectionIsBlocked() {
+    return Boolean(state.review.selectionUnverified || hiddenReviewSelection() || state.review.listController || state.review.searchTimer);
+}
+
+function keepVisibleSelection() {
+    if (reviewActionIsBusy() || aiReviewIsActive()) return;
+    state.review.outsideSelection?.forEach(function (row) {
+        state.review.selectedRows.delete(row);
+        state.review.selectedItems.delete(row);
+    });
+    state.review.outsideSelection = new Set();
+    renderReviewSelectionControls();
+}
+
+async function toggleSelectionView() {
+    if (reviewActionIsBusy() || state.review.listController || !await flushReviewDraft()) return;
+    state.review.selectionOnly = !state.review.selectionOnly && state.review.selectedRows.size > 0;
+    try { await loadReviewList(0); }
+    catch (error) { toast(error.message, "error"); }
 }
 
 function renderReviewSelectionControls() {
@@ -746,10 +895,17 @@ function renderReviewSelectionControls() {
     selectPage.disabled = !rows.length || locked;
     selectPage.checked = Boolean(rows.length) && selectedOnPage === rows.length;
     selectPage.indeterminate = selectedOnPage > 0 && selectedOnPage < rows.length;
-    el("review-selected-count").textContent = "已选 " + state.review.selectedRows.size.toLocaleString("zh-CN") + " 项";
+    var outside = hiddenReviewSelection();
+    el("selection-warning").hidden = !outside;
+    el("selection-warning-note").textContent = outside + " 项在当前结果外，请先选择操作范围";
+    el("review-selected-count").textContent = state.review.selectionOnly ? "返回筛选结果" : "已选 " + state.review.selectedRows.size.toLocaleString("zh-CN") + " 项";
+    el("review-selected-count").setAttribute("aria-pressed", String(Boolean(state.review.selectionOnly)));
+    el("review-selected-count").disabled = locked;
     el("btn-review-clear-selection").disabled = state.review.selectedRows.size === 0 || locked;
-    el("btn-accept-selected").disabled = state.review.selectedRows.size === 0 || locked;
-    el("btn-ai-review-selected").disabled = state.review.selectedRows.size === 0 || locked || translationInProgress();
+    el("btn-accept-selected").disabled = state.review.selectedRows.size === 0 || locked || selectionIsBlocked();
+    el("btn-ai-review-selected").disabled = state.review.selectedRows.size === 0 || locked || translationInProgress() || selectionIsBlocked();
+    el("btn-batch-undo").hidden = !state.review.undoBatch;
+    el("btn-batch-undo").disabled = locked || translationInProgress();
     el("btn-review-clear-selection").hidden = el("btn-accept-selected").hidden = !state.review.selectedRows.size;
     el("review-selected-count").hidden = !state.review.selectedRows.size;
     renderRetryControls();
@@ -758,7 +914,7 @@ function renderReviewSelectionControls() {
 function renderReviewQueue(keepPosition) {
     var queue = el("review-queue"), scroll = keepPosition ? queue.scrollTop : 0;
     el("review-queue-count").textContent = state.review.total.toLocaleString("zh-CN") + " 项";
-    el("review-search-count").textContent = (state.review.query ? "全文搜索命中 " : "当前筛选 ")
+    el("review-search-count").textContent = (state.review.selectionOnly ? "仅看所选 " : state.review.query ? "全文搜索命中 " : "当前筛选 ")
         + state.review.total.toLocaleString("zh-CN") + " 条";
     if (!state.review.items.length) {
         queue.innerHTML = '<div class="empty-state compact">当前筛选下没有条目</div>';
@@ -769,7 +925,7 @@ function renderReviewQueue(keepPosition) {
             var checked = state.review.selectedRows.has(item.row) ? " checked" : "";
             var selectable = reviewItemIsSelectable(item) && !reviewActionIsBusy() && !aiReviewIsActive();
             var aiStatus = (column.ai_review || {}).status || "";
-            var aiLabel = { reclassified: "系统已校正", fixed: "AI 已修复", confirmed: "AI 检查通过", unresolved: "AI 未解决", conflict: "AI 冲突" }[aiStatus] || "";
+            var aiLabel = { suggested: "抽检有建议", reclassified: "系统已校正", fixed: "AI 已修复", confirmed: "AI 检查通过", unresolved: "AI 未解决", conflict: "AI 冲突" }[aiStatus] || "";
             if (column.ai_review?.quick_retry && aiStatus === "fixed") aiLabel = "重试成功";
             var reason = column.violations?.[0]?.label || column.reason_labels?.[0];
             return '<div class="queue-item' + (item.row === state.review.selectedRow ? " selected" : "") + '" data-review-row="' + item.row + '">'
@@ -821,6 +977,7 @@ async function selectReviewRow(row) {
 
 function reviewColumnLabel(column) {
     if (column.manual_confirmed) return "人工已确认";
+    if (column.pending_retranslation) return "待重译，显示旧译";
     if (column.manual_action === "draft") return "人工草稿";
     if (column.derived_review) return "关联行待处理";
     return statusLabel(column.status);
@@ -853,10 +1010,23 @@ function renderReviewEditor(item) {
     var draft = reviewDrafts.get(reviewDraftKey(activeFilePath(), item.row));
     if (draft && (draft.conflict || draft.original !== state.review.editorSource
         || typeof draft.base_text === "string" && draft.base_text !== state.review.editorSavedText)) {
+        draft.recovered = true;
+        draft.needsReload = false;
+        draft.deferred = false;
         draft.conflict = true;
         draft = null;
     }
     el("editor-target").value = draft ? draft.text : column.translated || "";
+    el("editor-reference").hidden = !column.previous_source;
+    el("editor-reference-source").textContent = column.previous_source || "";
+    el("editor-reference-translation").textContent = column.previous_translation || "";
+    el("btn-use-reference").hidden = !column.previous_translation;
+    var sample = column.ai_review || {};
+    el("editor-sample").hidden = !sample.sampled || Boolean(column.manual_action);
+    el("editor-sample-note").textContent = "抽检 · " + (sample.sample_reasons || []).join("、")
+        + (sample.suggestion ? "，建议核对以下译文" : sample.status === "confirmed" ? "，检查通过" : "，请人工核对");
+    el("editor-sample-proposal").textContent = sample.suggestion || "";
+    el("btn-use-proposal").hidden = !sample.suggestion;
     renderDraftRecovery();
     showTargetMatches();
     renderRetryControls();
@@ -907,7 +1077,8 @@ function renderReviewEditor(item) {
     el("editor-generation").innerHTML = meta.map(function (entry) {
         return "<div><dt>" + escapeHtml(entry[0]) + "</dt><dd>" + escapeHtml(entry[1]) + "</dd></div>";
     }).join("");
-    reviewSaveNote(draft && typeof draft.base_text !== "string" ? "旧版草稿尚未写回，可点击保存草稿"
+    reviewSaveNote(currentReviewConflict() ? "已有新版本，请比较两份译文后再选择"
+        : draft && typeof draft.base_text !== "string" ? "旧版草稿尚未写回，可点击保存草稿"
         : draft ? "有尚未写回的本地草稿" + (draft.error ? "：" + draft.error : "")
         : column.manual_confirmed ? "此译文已由人工确认" : "修改后自动保存草稿", Boolean(draft && draft.error));
 }
@@ -925,8 +1096,8 @@ function statusLabel(status) {
     }[status] || status || "待复核";
 }
 
-async function saveReview(action) {
-    if (reviewActionIsBusy() || aiReviewIsActive()) return;
+async function saveReview(action, resolving) {
+    if (reviewActionIsBusy() || aiReviewIsActive() || currentReviewConflict() && !resolving) return;
     var row = state.review.selectedRow;
     if (row == null) return;
     var requestedPath = activeFilePath();
@@ -971,7 +1142,14 @@ async function saveReview(action) {
             await selectReviewRow(state.review.items[Math.min(index, state.review.items.length - 1)].row);
         }
         if (result.violations && result.violations.length) toast("保存后仍检测到 " + result.violations.length + " 个约束问题", "error");
-    } catch (error) { toast(error.message, "error"); }
+    } catch (error) {
+        if (error.httpStatus === 409 && requestedPath === activeFilePath()) {
+            await presentReviewConflict({
+                path: requestedPath, row: row, text: action === "preserve" ? state.review.editorSource : text,
+                original: state.review.editorSource, base_text: state.review.editorSavedText, version: 1,
+            });
+        } else toast(error.message, "error");
+    }
     finally {
         setReviewActionBusy();
         if (keepFocus && !el("review-editor").hidden && state.page === "review") {
@@ -982,7 +1160,7 @@ async function saveReview(action) {
 }
 
 async function acceptSelected() {
-    if (reviewActionIsBusy() || aiReviewIsActive()) return;
+    if (reviewActionIsBusy() || aiReviewIsActive() || selectionIsBlocked()) return;
     if (!await flushReviewDraft()) return;
     var edits = [];
     state.review.selectedItems.forEach(function (item, row) {
@@ -1001,6 +1179,26 @@ async function acceptSelected() {
         state.hasUnexportedResult = result.saved_count > 0 || state.hasUnexportedResult;
         state.exportReady = true;
         clearReviewSelection();
+        await refreshReviewAfterEdit();
+    } catch (error) {
+        if (error.httpStatus === 409) {
+            state.review.selectionUnverified = true;
+            await refreshReviewAfterEdit().catch(function () {});
+        }
+        toast(error.message, "error");
+    }
+    finally { setReviewActionBusy(); }
+}
+
+async function undoBatchAccept() {
+    var id = state.review.undoBatch, path = activeFilePath();
+    if (!id || !path || reviewActionIsBusy() || aiReviewIsActive() || translationInProgress()) return;
+    if (!await flushReviewDraft() || path !== activeFilePath()) return;
+    setReviewActionBusy("batch_undo", "btn-batch-undo");
+    try {
+        var result = await API.post("/review/batch-undo", {file_path: path, batch_id: id});
+        toast("已恢复 " + result.saved_count + " 条，跳过 " + result.skipped + " 条", "success");
+        state.hasUnexportedResult = Boolean(result.saved_count || state.hasUnexportedResult);
         await refreshReviewAfterEdit();
     } catch (error) { toast(error.message, "error"); }
     finally { setReviewActionBusy(); }
@@ -1024,6 +1222,7 @@ async function jumpToReviewRow(row) {
     var request = review.jumpRequest = (review.jumpRequest || 0) + 1;
     if (!await flushReviewDraft()) return;
     if (review !== state.review || request !== review.jumpRequest || path !== activeFilePath()) return;
+    review.selectionOnly = false;
     var listRequest = review.listRequestId;
     try {
         var result = await API.get(

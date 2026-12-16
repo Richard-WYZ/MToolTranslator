@@ -2,7 +2,6 @@ from __future__ import annotations
 from typing import Any, Callable, TYPE_CHECKING
 import translation.checkpoint as checkpoint
 from translation.batching import BatchJob, candidate_needs_sensitive_repair, pack_api_candidate_batches
-from translation.output import write_json_items
 from translation.workflow.parallel_decisions import partition_primary_result
 from translation.workflow.parallel_progress import apply_parallel_results, finalize_parallel_run
 from translation.workflow.parallel_support import (
@@ -638,7 +637,7 @@ class PhasedBatchWorkflow:
                 result_records=self.result_records, deferred_confirmed_terms=self.deferred_confirmed_terms,
             )
 
-        write_json_items(self.translated_items, self.target_path)
+        self.pipeline._writer.ensure_published()
         return self.translated_items
 
 

@@ -15,6 +15,9 @@ from dataclasses import dataclass, field
 from functools import cached_property
 from typing import Any, Callable, Iterable
 
+from translation.batching.interruption import (
+    TranslationInterrupted, check_service, interrupt, interrupted, service_error,
+)
 from translation.batching.payloads import BatchTranslationError
 
 
@@ -276,11 +279,7 @@ class _RunFailures:
     lock: threading.Lock = field(default_factory=threading.Lock)
 
     def remember(self, job: BatchJob, error: Exception) -> None:
-        if (
-            getattr(error, "quota_exhausted", False)
-            or getattr(error, "configuration_error", False)
-            or getattr(error, "status_code", None) in (401, 402)
-        ):
+        if service_error(error):
             with self.lock:
                 self.errors.setdefault(job.model, error)
 
@@ -308,7 +307,7 @@ def run_concurrent_batches(
     with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="api-batch") as executor:
         active: set[Future[BatchResult]] = set()
         while True:
-            while len(active) < workers:
+            while len(active) < workers and not interrupted():
                 job = next(queued, None)
                 if job is None:
                     break
@@ -319,12 +318,15 @@ def run_concurrent_batches(
                     retries, backoff, check_stop, failures,
                 ))
             if not active:
+                check_service()
                 return
             done, active = wait(active, return_when=FIRST_COMPLETED)
             for future in done:
                 if check_stop:
                     check_stop()
-                yield future.result()
+                result = future.result()
+                if not isinstance(result.error, TranslationInterrupted):
+                    yield result
 
 
 def run_dynamic_batches(
@@ -408,8 +410,8 @@ def run_dynamic_batches(
         thread_name_prefix="api-batch",
     ) as executor:
         future_map: dict[Future[BatchResult], BatchJob] = {}
-        while ready or future_map:
-            while ready and len(future_map) < workers:
+        while (ready and not interrupted()) or future_map:
+            while ready and len(future_map) < workers and not interrupted():
                 if check_stop:
                     check_stop()
                 job = pop_admissible()
@@ -441,10 +443,15 @@ def run_dynamic_batches(
                 result = future.result()
                 if admission_policy is not None:
                     admission_policy.completed(job, result)
+                if isinstance(result.error, TranslationInterrupted):
+                    # No usable response. Its rows remain pending instead of
+                    # becoming completed failures. Drain successful siblings.
+                    continue
                 completed.append(result)
                 followups = on_result(job, result) or ()
                 for followup in followups:
                     enqueue(followup)
+    check_service()
     return completed
 
 
@@ -480,7 +487,7 @@ def _run_with_retries(
     for attempt in range(max_retries + 1):
         if check_stop:
             check_stop()
-        blocked = failures.get(job)
+        blocked = interrupted() or failures.get(job)
         if blocked is not None:
             return BatchResult(job.batch_id, {}, blocked, attempts, time.perf_counter() - start)
         attempts = attempt + 1
@@ -491,6 +498,10 @@ def _run_with_retries(
         except Exception as exc:
             last_error = exc
             failures.remember(job, exc)
+            permanent = interrupt(exc)
+            if permanent:
+                last_error = permanent
+                break
             if isinstance(exc, BatchTranslationError) or getattr(exc, "retryable", True) is False or failures.get(job):
                 break
             if attempt >= max_retries:
@@ -501,12 +512,16 @@ def _run_with_retries(
                 delay = max(float(delay), max(0.0, float(retry_after)))
             # Preserve the provider's full delay while remaining responsive
             # to cancellation, even on long Retry-After values.
-            while delay > 0:
+            while delay > 0 and not interrupted():
                 interval = min(delay, 0.25) if check_stop else delay
                 time.sleep(interval)
                 delay -= interval
                 if check_stop:
                     check_stop()
+    if last_error and not job.batch_id.startswith("api_event_single_repair_"):
+        # Ordinary transient failures still get their configured retries.
+        # A timed-out optional repair retains its first pass.
+        last_error = interrupt(last_error, exhausted=True) or last_error
     elapsed = time.perf_counter() - start
     return BatchResult(job.batch_id, {}, last_error, attempts, elapsed)
 

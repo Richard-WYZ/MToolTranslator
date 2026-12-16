@@ -5,13 +5,19 @@ import time
 from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
+
+from translation.usage.budget import RunBudget, normalize_budget
 
 
 class UsageTracker:
     """Thread-safe counters owned by one run, independent of other tasks."""
 
-    def __init__(self) -> None:
+    def __init__(
+        self, budget: dict[str, Any] | None = None, *, check_admission: Callable[[], None] | None = None,
+    ) -> None:
+        self._limits = normalize_budget(budget)
+        self._check_admission = check_admission
         self._lock = threading.Lock()
         self._totals: dict[str, Any] = {}
         self._request_latencies: dict[tuple[str, str], list[float]] = {}
@@ -19,6 +25,7 @@ class UsageTracker:
 
     def reset(self) -> None:
         with self._lock:
+            self._budget = RunBudget(self._limits) if self._limits else None
             self._totals["prompt_tokens"] = 0
             self._totals["completion_tokens"] = 0
             self._totals["total_tokens"] = 0
@@ -30,6 +37,12 @@ class UsageTracker:
             self._totals["runtime"] = {}
             self._request_latencies.clear()
 
+
+    def counts(self) -> dict[str, int]:
+        """Cheap per-stage deltas without copying latency series or all models."""
+        keys = ("prompt_tokens", "completion_tokens", "total_tokens", "calls", "request_calls")
+        with self._lock:
+            return {key: self._totals[key] for key in keys}
 
     def snapshot(self) -> dict[str, Any]:
         with self._lock:
@@ -43,6 +56,8 @@ class UsageTracker:
             else 0.0
         )
         result["request_latency_seconds"] = _latency_summary(latency_samples)
+        if self._budget:
+            result["budget"] = self._budget.snapshot()
         return result
 
 
@@ -69,14 +84,46 @@ class UsageTracker:
                 self._request_latencies.setdefault(key, []).append(max(0.0, now - float(started_at)))
 
 
-    def record(self, provider: str, model: str, usage: dict[str, Any] | None) -> None:
-        if not usage:
-            return
-        prompt_tokens = int(usage.get("prompt_tokens") or usage.get("input_tokens") or 0)
-        completion_tokens = int(usage.get("completion_tokens") or usage.get("output_tokens") or 0)
-        total_tokens = int(usage.get("total_tokens") or (prompt_tokens + completion_tokens))
-        if prompt_tokens == 0 and completion_tokens == 0 and total_tokens == 0:
-            return
+    @contextmanager
+    def inference(
+        self, provider: str, model: str, payload: dict[str, Any],
+        check_cancelled: Callable[[], None] | None = None,
+    ) -> Iterator[Callable[[dict[str, Any] | None], None]]:
+        """Charge one physical transmission, including transport/protocol retries."""
+        budget = self._budget
+
+        def guard() -> None:
+            if self._check_admission:
+                self._check_admission()
+            if check_cancelled:
+                check_cancelled()
+
+        reserved = budget.reserve(payload, guard) if budget else (0, 0)
+        reported = (0, 0, 0)
+
+        def receipt(usage: dict[str, Any] | None) -> None:
+            nonlocal reported
+            reported = self.record(provider, model, usage)
+
+        started = self.record_request_start(provider, model)
+        try:
+            yield receipt
+        finally:
+            self.record_response_received(provider, model, started)
+            if budget:
+                budget.settle(reserved, reported)
+
+    def record(self, provider: str, model: str, usage: dict[str, Any] | None) -> tuple[int, int, int]:
+        if not usage or not isinstance(usage, dict):
+            return 0, 0, 0
+        try:
+            prompt_tokens = max(0, int(usage.get("prompt_tokens") or usage.get("input_tokens") or 0))
+            completion_tokens = max(0, int(usage.get("completion_tokens") or usage.get("output_tokens") or 0))
+            total_tokens = max(int(usage.get("total_tokens") or 0), prompt_tokens + completion_tokens)
+        except (TypeError, ValueError, OverflowError):
+            return 0, 0, 0
+        if not total_tokens:
+            return 0, 0, 0
 
         provider = provider or "unknown"
         model = model or "unknown"
@@ -106,6 +153,7 @@ class UsageTracker:
             model_totals["completion_tokens"] += completion_tokens
             model_totals["total_tokens"] += total_tokens
             model_totals["calls"] += 1
+        return prompt_tokens, completion_tokens, total_tokens
 
 
     def set_runtime_metadata(self, key: str, value: Any) -> None:
@@ -175,6 +223,15 @@ def snapshot() -> dict[str, Any]:
     return _active_tracker.get().snapshot()
 
 
+@contextmanager
+def inference(
+    provider: str, model: str, payload: dict[str, Any],
+    check_cancelled: Callable[[], None] | None = None,
+) -> Iterator[Callable[[dict[str, Any] | None], None]]:
+    with _active_tracker.get().inference(provider, model, payload, check_cancelled) as receipt:
+        yield receipt
+
+
 def record_request_start(provider: str = "", model: str = "") -> float:
     return _active_tracker.get().record_request_start(provider, model)
 
@@ -191,4 +248,4 @@ def set_runtime_metadata(key: str, value: Any) -> None:
     _active_tracker.get().set_runtime_metadata(key, value)
 
 
-__all__ = ["UsageTracker", "use_tracker", "diff", "record", "record_request_start", "record_response_received", "reset", "set_runtime_metadata", "snapshot"]
+__all__ = ["UsageTracker", "use_tracker", "inference", "diff", "record", "record_request_start", "record_response_received", "reset", "set_runtime_metadata", "snapshot"]

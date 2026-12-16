@@ -15,6 +15,22 @@ from app.services.task_coordinator import TaskCoordinator, default_task_coordina
 TaskRegistry = MutableMapping[str, TranslationTask]
 
 
+def run_configuration(batch: dict, *, resume_mode: str = "auto", budget: dict | None = None) -> dict:
+    from translation.usage import normalize_budget
+    try:
+        limits = normalize_budget(budget or {})
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return {**batch, "resume_mode": resume_mode, "usage_budget": limits}
+
+
+def saved_execution_profile(data: dict, model: str) -> tuple[str, dict]:
+    batch = (data.get("model_configuration") or {}).get("batch_translation")
+    if isinstance(batch, dict) and batch:
+        return "checkpoint", {"batch_translation": {**batch, **(data.get("scheduling") or {})}}
+    return ("single_model" if model.startswith("api:") else "local"), {}
+
+
 def task_for_file(tasks: TaskRegistry, file_path: str) -> TranslationTask | None:
     abs_path = os.path.normcase(os.path.abspath(file_path))
     for task in reversed(list(tasks.values())):
@@ -33,6 +49,8 @@ def start_translation_task(
     translate_columns: list[int] | None = None,
     execution_profile: str = "quality_first",
     profile_options: dict | None = None,
+    resume_mode: str = "auto",
+    budget: dict | None = None,
     ai_review_tasks: MutableMapping[str, object] | None = None,
     coordinator: TaskCoordinator | None = None,
 ) -> dict:
@@ -46,6 +64,7 @@ def start_translation_task(
         provider,
         profile_options,
     )
+    batch_config = run_configuration(batch_config, resume_mode=resume_mode, budget=budget)
     coordinator = coordinator or default_task_coordinator()
     try:
         with coordinator.admission(

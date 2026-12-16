@@ -2,7 +2,7 @@
 
 async function ensureCanReplaceFile() {
     if (state.exportBusy) { toast("正在导出，请稍候再切换项目"); return false; }
-    if (state.review.actionBusy || state.startPreparing || state.inspectingFile) return false;
+    if (state.review.actionBusy || state.startPreparing || state.inspectingFile || state.versionBusy) return false;
     if (!state.filePath) return true;
     if (["starting", "running", "paused", "stopping", "finalizing"].includes(state.taskStatus) || aiReviewIsActive()) {
         toast("任务仍在运行，请先停止并等待写盘", "error");
@@ -24,31 +24,40 @@ async function applyImportedFile(result, fallbackSize) {
     state.preview = preview;
     state.totalRows = preview.total_rows || 0;
     renderFile(); invalidatePreflight();
+    if (typeof findPreviousProjects === "function") findPreviousProjects(state.filePath);
 }
 
-async function inspectExistingTranslations() {
+async function inspectExistingTranslations(options) {
     if (!state.filePath || state.inspectingFile || state.reviewOnly || !await ensureCanReplaceFile()) return;
     state.inspectingFile = true;
+    var fill = options && options.fill === true;
+    if (typeof stopVersionLookup === "function") stopVersionLookup();
     updateActionStates();
     try {
         var result = await API.post("/review/import", { file_path: state.filePath, session_id: state.sessionId });
-        state.reviewOnly = true;
+        state.reviewOnly = !fill;
+        state.incremental = Boolean(fill);
+        state.runMode = fill ? "remaining" : "";
+        el("version-match").hidden = true;
+        el("version-reveal").hidden = true;
         state.exportReady = true;
         state.hasUnexportedResult = true;
         el("result-summary").hidden = false;
         el("result-title").textContent = "已有译文检查完成";
         el("result-description").textContent = "";
         renderResultMetrics(result);
-        if (state.page === "translate" || state.page === "review") {
+        if (!fill && (state.page === "translate" || state.page === "review")) {
             await openReviewSearch({ query: "", scope: "both", filter: result.review_required ? "required" : "all" });
         }
-        toast("本机检查完成，已保留原文件和已有译文", "success");
+        if (!fill) toast("本机检查完成，已保留原文件和已有译文", "success");
     } catch (error) {
         toast(error.message, "error");
+        return;
     } finally {
         state.inspectingFile = false;
         updateActionStates();
     }
+    if (fill) await startTranslation();
 }
 
 async function chooseSourceFile() {
@@ -133,6 +142,7 @@ function resetFile() {
     state.reviewOnly = false;
     state.reopenedComplete = false;
     state.reopenedPartial = false;
+    if (typeof resetProjectVersion === "function") resetProjectVersion();
     state.inspectingFile = false;
     state.preflight = null;
     state.taskId = "";
@@ -168,6 +178,19 @@ function lockFileControls(locked) {
     el("btn-clear-file").disabled = locked;
 }
 
+function currentRunRequest() {
+    var saved = state.runMode === "saved" && state.projectModel;
+    var model = saved || selectedModel();
+    return {
+        file_path: state.filePath, model: model,
+        provider: model.startsWith("ollama:") ? "ollama" : "api",
+        prompt_style: "professional", execution_profile: state.profile,
+        profile_options: profileOptions(), saved_profile: Boolean(saved),
+        resume_mode: state.runMode === "retranslate" ? "retranslate" : state.runMode ? "remaining" : "auto",
+        budget: typeof translationBudget === "function" ? translationBudget() : {},
+    };
+}
+
 async function runPreflight(options) {
     options = options || {};
     if (!state.filePath || (state.startPreparing && !options.silent)) return null;
@@ -175,15 +198,13 @@ async function runPreflight(options) {
     el("btn-preflight").textContent = "正在分析…";
     var path = state.filePath;
     var requestId = state.preflightRequestId = (state.preflightRequestId || 0) + 1;
+    if (state.preflightController) state.preflightController.abort();
+    var controller = typeof AbortController === "function" ? new AbortController() : null;
+    state.preflightController = controller;
+    updateActionStates();
     el("preflight-state").textContent = "检查中…";
     try {
-        var payload = await API.post("/preflight", options.request || {
-            file_path: state.filePath,
-            model: selectedModel(),
-            provider: selectedModel().startsWith("ollama:") ? "ollama" : "api",
-            execution_profile: state.profile,
-            profile_options: profileOptions(),
-        });
+        var payload = await API.post("/preflight", options.request || currentRunRequest(), { signal: controller && controller.signal });
         if (path !== state.filePath || requestId !== state.preflightRequestId) return null;
         state.preflight = payload;
         renderPreflight();
@@ -193,6 +214,10 @@ async function runPreflight(options) {
     } catch (error) {
         if (path !== state.filePath || requestId !== state.preflightRequestId) return null;
         state.preflight = null;
+        if (error.name === "AbortError") {
+            el("preflight-state").textContent = "已停止";
+            return null;
+        }
         toast(error.message, "error");
         el("preflight-panel").open = true;
         el("preflight-state").textContent = "检查失败";
@@ -201,6 +226,7 @@ async function runPreflight(options) {
         el("preflight-empty").textContent = error.message;
         return null;
     } finally {
+        if (state.preflightController === controller) state.preflightController = null;
         el("btn-preflight").disabled = false;
         el("btn-preflight").textContent = "重新检查文件";
         updateActionStates();
@@ -214,6 +240,11 @@ function renderPreflight() {
     el("preflight-result").hidden = false;
     el("pf-total").textContent = payload.file.total_entries.toLocaleString("zh-CN");
     el("pf-model").textContent = payload.file.model_bound_entries.toLocaleString("zh-CN");
+    var plan = payload.plan || {};
+    el("preflight-plan").textContent = payload.plan
+        ? "可复用 " + plan.reusable + " 条（其中人工 " + plan.manual + " 条），本机处理 " + plan.local
+            + " 条，预计送译 " + plan.model_bound + " 条（其中重译 " + plan.retranslate + " 条）。"
+        : "";
     el("pf-preserved").textContent = payload.file.deterministic_or_preserved_entries.toLocaleString("zh-CN");
     el("pf-checkpoint").textContent = payload.checkpoint.found
         ? payload.checkpoint.completed.toLocaleString("zh-CN") + (payload.checkpoint.model_match ? "" : " · 需重验")
@@ -231,8 +262,9 @@ function renderPreflight() {
 
 async function startTranslation() {
     if (state.settingsBusy || (typeof benchmarkIsActive === "function" && benchmarkIsActive())) return;
-    if (!state.filePath || state.startPreparing || state.reviewOnly || state.inspectingFile || ["starting", "running", "paused", "stopping", "finalizing"].includes(state.taskStatus) || aiReviewIsActive()) return;
+    if (!state.filePath || state.startPreparing || state.reviewOnly || state.inspectingFile || state.versionBusy || ["starting", "running", "paused", "stopping", "finalizing"].includes(state.taskStatus) || aiReviewIsActive()) return;
     state.startPreparing = true;
+    if (typeof stopVersionLookup === "function") stopVersionLookup();
     updateTaskStatus("starting");
     el("btn-start").textContent = "正在准备…";
     updateActionStates();
@@ -243,14 +275,7 @@ async function startTranslation() {
             return;
         }
         state.taskStatus = "starting";
-        var request = {
-            file_path: state.filePath,
-            model: selectedModel(),
-            provider: selectedModel().startsWith("ollama:") ? "ollama" : "api",
-            prompt_style: "professional",
-            execution_profile: state.profile,
-            profile_options: profileOptions(),
-        };
+        var request = currentRunRequest();
         if (typeof flushReviewDraft === "function" && !(await flushReviewDraft())) {
             state.taskStatus = "idle";
             updateTaskStatus("idle", "译文尚未保存，请先处理保存错误。");
@@ -259,10 +284,27 @@ async function startTranslation() {
         var prepared = await runPreflight({ silent: true, request: request });
         if (!prepared || !prepared.ok) {
             state.taskStatus = "idle";
-            updateTaskStatus("idle", "暂时无法开始，请按文件检查详情修复后重试。");
+            updateTaskStatus("idle", el("preflight-state").textContent === "已停止"
+                ? "已停止检查，保留原有进度" : "暂时无法开始，请按文件检查详情修复后重试。");
             return;
         }
-        var result = await API.post("/translate/start", request);
+        if (typeof confirmRecalculation === "function" && !confirmRecalculation(prepared, request)) {
+            state.taskStatus = "idle";
+            return;
+        }
+        var result = request.saved_profile
+            ? await API.post("/recovery/resume", {file_path: request.file_path, resume_mode: request.resume_mode, budget: request.budget})
+            : await API.post("/translate/start", request);
+        state.projectModel = result.profile?.primary_model || request.model;
+        state.projectConnectionChanged = false;
+        state.review.stats = null;
+        state.projectFailures = 0;
+        state.runMode = "saved";
+        state.runConsent = "";
+        state.incremental = false;
+        state.versionPlan = null;
+        el("version-match").hidden = true;
+        el("version-reveal").hidden = true;
         state.reopenedComplete = false;
         state.reopenedPartial = false;
         state.taskId = result.task_id;
@@ -311,6 +353,7 @@ async function pollProgress(generation) {
         if (generation !== state.pollingGeneration) return;
         state.pollingFailures = 0;
         state.taskStatus = progress.status;
+        if (progress.profile?.primary_model) state.projectModel = progress.profile.primary_model;
         renderProgress(progress);
         if (["completed", "cancelled", "error"].includes(progress.status)) {
             stopPolling();
@@ -358,9 +401,15 @@ function renderProgress(progress) {
     var usage = progress.token_usage || {};
     var totalTokens = usage.total_tokens || ((usage.prompt_tokens || usage.input_tokens || 0) + (usage.completion_tokens || usage.output_tokens || 0));
     el("metric-tokens").textContent = totalTokens ? Number(totalTokens).toLocaleString("zh-CN") : "—";
+    if (typeof renderUsageBudget === "function") renderUsageBudget(usage);
     el("control-note").hidden = !progress.control_note;
     el("control-note").textContent = progress.control_note || "";
     updateTaskStatus(progress.status, progress.error);
+    if (progress.interruption) {
+        el("task-status-badge").textContent = "已中断，可继续";
+        el("task-status-badge").className = "status-badge warning";
+    }
+    el("phase-track").hidden = Boolean(progress.interruption || progress.status === "cancelled" || progress.status === "error");
     updatePhases(progress.phase);
     if (["completed", "cancelled", "error"].includes(progress.status)) renderResult(progress);
 }
@@ -406,14 +455,15 @@ function renderResult(progress) {
     var title = progress.status === "completed"
         ? (needs ? "翻译完成，可继续检查译文" : "翻译与质量检查完成")
         : progress.status === "cancelled" ? "任务已停止，部分结果已安全写盘" : "任务异常结束，检查点已保留";
-    el("result-title").textContent = title;
+    el("result-title").textContent = progress.interruption ? "已保留进度，处理后可继续" : title;
     el("result-summary").dataset.status = progress.status;
-    el("result-description").textContent = "";
+    el("result-description").textContent = progress.reused ? "已复用 " + Number(progress.reused).toLocaleString("zh-CN") + " 条" : "";
     renderResultMetrics(summary);
 }
 
 function renderResultMetrics(summary) {
     var failed = Number(summary.review_required || 0);
+    state.projectFailures = failed;
     el("btn-show-failures").hidden = !failed;
     el("btn-show-failures").textContent = "查看 " + failed.toLocaleString("zh-CN") + " 条失败项";
     var metrics = [
@@ -422,6 +472,7 @@ function renderResultMetrics(summary) {
         ["翻译失败", failed],
         ["规则保留", summary.preserved || 0],
     ];
+    if (summary.pending) metrics.push(["尚未处理", summary.pending]);
     el("result-metrics").innerHTML = metrics.map(function (item) {
         return "<span>" + item[0] + " <b>" + Number(item[1]).toLocaleString("zh-CN") + "</b></span>";
     }).join("");
@@ -430,8 +481,8 @@ function renderResultMetrics(summary) {
 function updateActionStates(progress) {
     var status = state.taskStatus;
     var active = state.startPreparing || ["running", "paused", "stopping", "finalizing", "starting"].includes(status);
-    var modelReady = typeof translationModelReady !== "function" || translationModelReady();
-    var reviewing = aiReviewIsActive() || Boolean(state.review.actionBusy) || state.inspectingFile;
+    var modelReady = state.runMode === "saved" && state.projectModel || typeof translationModelReady !== "function" || translationModelReady();
+    var reviewing = aiReviewIsActive() || Boolean(state.review.actionBusy) || state.inspectingFile || Boolean(state.versionBusy);
     var terminal = ["completed", "cancelled", "error"].includes(status);
     var existing = Number(state.preview && state.preview.existing_translations || 0);
     var canInspect = existing && !state.reviewOnly && !state.reopenedComplete && !state.reopenedPartial && !state.exportReady && !state.taskId && !active;
@@ -439,6 +490,8 @@ function updateActionStates(progress) {
     el("existing-hint").textContent = state.inspectingFile ? "正在本机检查译文与格式…"
         : "发现 " + existing.toLocaleString("zh-CN") + " 条已有译文，可在本机检查，无需调用模型。";
     el("btn-check-existing").disabled = Boolean(reviewing || state.exportBusy);
+    el("btn-fill-existing").hidden = !canInspect || !modelReady;
+    el("btn-fill-existing").disabled = Boolean(reviewing || state.exportBusy || state.settingsBusy);
     el("profile-panel").hidden = Boolean(state.reviewOnly);
     el("preflight-panel").hidden = !state.filePath || state.reviewOnly;
     el("task-progress").hidden = !active && !terminal;
@@ -449,7 +502,7 @@ function updateActionStates(progress) {
         : status === "cancelled" || status === "error" || state.reopenedPartial ? "从断点继续" : canInspect ? "重新翻译全文" : "开始翻译";
     el("btn-start").classList.toggle("btn-primary", !state.exportReady);
     el("btn-start").classList.toggle("btn-secondary", Boolean(state.exportReady));
-    el("btn-open-review").hidden = !state.filePath || (!active && !terminal && !state.exportReady);
+    el("btn-open-review").hidden = !state.filePath || (!active && !state.exportReady && !state.hasUnexportedResult);
     el("task-hint").hidden = Boolean(active || terminal);
     el("task-hint").textContent = state.reviewOnly ? "已保留原译文，可在复核页按需重译"
         : state.inspectingFile ? "检查中…" : !state.filePath ? "选择文件后即可开始" : !modelReady ? "请先配置可用模型"
@@ -462,7 +515,7 @@ function updateActionStates(progress) {
     el("btn-pause").hidden = status !== "running";
     el("btn-resume").hidden = status !== "paused";
     el("btn-stop").hidden = !["running", "paused", "stopping"].includes(status);
-    el("btn-preflight").disabled = active || reviewing || !state.filePath || !modelReady;
+    el("btn-preflight").disabled = active || reviewing || !state.filePath || !modelReady || Boolean(state.preflightController);
     all("input, select, button", el("profile-panel")).forEach(function (node) {
         if (active) {
             if (!node.hasAttribute("data-task-disabled")) node.dataset.taskDisabled = node.disabled ? "1" : "0";
@@ -482,6 +535,7 @@ function updateActionStates(progress) {
     el("btn-review-export").disabled = !canExport;
     el("btn-export-original").disabled = !canExport;
     el("export-more").hidden = !state.exportReady || !state.originalFilePath || !(window.pywebview && window.pywebview.api);
+    if (typeof renderRunOptions === "function") renderRunOptions(active, reviewing);
     lockFileControls(active || state.exportBusy || reviewing);
 }
 

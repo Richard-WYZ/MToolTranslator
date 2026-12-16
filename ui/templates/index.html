@@ -13,6 +13,7 @@
     <link rel="stylesheet" href="/static/css/review-workspace.css">
     <link rel="stylesheet" href="/static/css/simple-workflow.css">
     <link rel="stylesheet" href="/static/css/responsive.css">
+    <link rel="stylesheet" href="/static/css/versions.css">
 </head>
 <body>
 <svg xmlns="http://www.w3.org/2000/svg" width="0" height="0" aria-hidden="true" class="icon-library">
@@ -110,6 +111,26 @@
                         <div id="existing-translations" class="existing-translations" hidden>
                             <span id="existing-hint" role="status"></span>
                             <button id="btn-check-existing" class="btn btn-secondary btn-sm">检查已有译文</button>
+                            <button id="btn-fill-existing" class="btn btn-secondary btn-sm" hidden>只补缺失和失败项</button>
+                        </div>
+                        <button type="button" id="version-reveal" class="text-button" hidden>从其他项目继承旧译</button>
+                        <div id="version-match" class="version-match" hidden>
+                            <div class="version-head">
+                                <strong id="version-title">沿用旧译</strong>
+                                <select id="version-source" aria-label="选择同一游戏的旧版项目"></select>
+                                <button type="button" id="version-compare" class="btn btn-secondary btn-sm">比较版本</button>
+                                <button type="button" id="version-dismiss" class="btn btn-ghost btn-sm">忽略</button>
+                            </div>
+                            <p class="version-status" role="status"><i class="activity-spinner" id="version-spinner" hidden></i><span id="version-note"></span>
+                                <button type="button" class="text-button" id="version-stop" hidden>停止</button></p>
+                            <div id="version-plan" hidden>
+                                <div id="version-counts" class="version-counts"></div>
+                                <div class="version-head">
+                                    <button type="button" class="btn btn-primary btn-sm" id="version-apply">继承旧译</button>
+                                    <button type="button" class="btn btn-secondary btn-sm" id="version-copy" hidden>仅继承旧译</button>
+                                    <span class="hint">保留旧项目和新版已有译文</span>
+                                </div>
+                            </div>
                         </div>
                         <div id="preview-wrap" class="preview-wrap" hidden>
                             <table class="data-table">
@@ -120,7 +141,17 @@
                     </section>
 
                     <section class="panel step-panel" id="profile-panel">
-                        <div class="model-config">
+                        <div class="version-head" id="resume-options" hidden>
+                            <label for="run-mode">翻译范围</label>
+                            <select id="run-mode">
+                                <option value="saved">按原方案继续</option>
+                                <option value="remaining">更换模型，只补缺失和失败项</option>
+                                <option value="retranslate">重译全部自动译文</option>
+                            </select>
+                            <span id="saved-model" class="hint"></span>
+                            <button type="button" id="retry-in-review" class="text-button">只重试失败项</button>
+                        </div>
+                        <div id="model-config" class="model-config">
                             <label for="model-select">翻译模型</label>
                             <select id="model-select" aria-describedby="model-help"><option value="">正在读取配置…</option></select>
                             <button id="btn-refresh-models" class="icon-only btn btn-ghost btn-sm" aria-label="刷新模型" title="刷新模型"><svg class="icon" aria-hidden="true" width="18" height="18"><use href="#icon-refresh"/></svg></button>
@@ -189,11 +220,28 @@
                                 <div class="metric"><span>已有断点</span><strong id="pf-checkpoint">0</strong></div>
                             </div>
                             <div id="preflight-routes" class="preflight-routes"></div>
+                            <p class="hint" id="preflight-plan"></p>
                             <div id="preflight-warnings"></div>
                         </div>
                     </details>
 
                     <section class="panel step-panel task-panel" id="task-panel">
+                        <details id="run-budget" class="simple-details">
+                            <summary>用量上限 <span id="budget-summary" class="step-state">不限</span></summary>
+                            <div class="limit-fields">
+                                <label>请求次数<input type="number" id="budget-requests" min="0" step="1" placeholder="不限"></label>
+                                <label>Token 上限<input type="number" id="budget-tokens" min="0" step="1" placeholder="不限"></label>
+                                <label>金额上限<input type="number" id="budget-cost" min="0" step="any" placeholder="不限"></label>
+                                <label>输入单价 / 百万<input type="number" id="budget-in" min="0" step="any" placeholder="选填"></label>
+                                <label>输出单价 / 百万<input type="number" id="budget-out" min="0" step="any" placeholder="选填"></label>
+                            </div>
+                            <div class="version-head"><small class="hint">每次启动翻译、重试、复核或评测单独计量。金额按所填单价估算，多模型按同价计算，最终以服务商账单为准。</small>
+                            <button class="text-button" type="button" id="clear-budget">清空上限</button></div>
+                        </details>
+                        <div id="run-notice" class="run-notice" role="status" hidden>
+                            <strong id="run-decision"></strong>
+                            <button type="button" class="btn btn-secondary btn-sm" id="only-remaining">只补缺失和失败项</button>
+                        </div>
                         <div id="task-progress" hidden>
                         <div class="panel-heading">
                             <div><div><h2>翻译进度</h2><p id="task-subtitle">选好文件后，点击开始即可</p></div></div>
@@ -216,9 +264,11 @@
                             <div class="metric"><span>Token</span><strong id="metric-tokens">—</strong></div>
                         </div>
                         <p id="control-note" class="control-note" hidden></p>
+                        <p id="budget-meter" class="hint" hidden></p>
                         </div>
                         <div class="task-actions">
                             <p class="hint" id="task-hint" role="status">选择文件后即可开始</p>
+                            <span class="version-status" id="run-preparing" role="status" hidden><i class="activity-spinner"></i>正在核对续译范围… <button class="text-button" id="cancel-prepare" type="button">停止</button></span>
                             <div class="button-row">
                                 <button id="btn-start" class="btn btn-primary" disabled>开始翻译</button>
                                 <button id="btn-pause" class="icon-only btn btn-secondary" disabled aria-label="暂停" title="暂停"><svg class="icon" aria-hidden="true" width="18" height="18"><use href="#icon-pause"/></svg></button>
@@ -267,15 +317,17 @@
                     <div class="review-toolbar-line">
                         <div class="filter-tabs" id="review-filters" role="group" aria-label="按翻译状态筛选">
                             <button data-filter="all" class="active">全部 <b id="review-count-all">0</b></button>
-                            <button data-filter="required">翻译失败 <b id="review-count-required">0</b></button>
-                            <button data-filter="advisory">建议复核 <b id="review-count-advisory">0</b></button>
-                            <button data-filter="translated">已翻译 <b id="review-count-translated">0</b></button>
+                            <button data-filter="required" title="需要重试或手动修复的失败项">需要处理 <b id="review-count-required">0</b></button>
+                            <button data-filter="advisory">建议检查 <b id="review-count-advisory">0</b></button>
+                            <button data-filter="my_edits" title="人工草稿、确认和保留原文">我的修改 <b id="review-count-edits">0</b></button>
+                            <button data-filter="done" title="已翻译或保留的条目">已完成 <b id="review-count-translated">0</b></button>
                             <details id="review-more" class="review-more-filters">
                                 <summary id="review-more-label">更多筛选</summary>
                                 <div>
                                     <section><h3>状态</h3>
                                         <button data-filter="draft">人工草稿</button>
                                         <button data-filter="manual">人工已确认</button>
+                                        <button data-filter="translated">已翻译</button>
                                         <button data-filter="preserved">保留原文</button>
                                         <button data-filter="pending">未处理</button>
                                         <button data-filter="issues">全部待复核</button>
@@ -292,6 +344,8 @@
                                         <button data-filter="length">长度</button>
                                     </section>
                                     <section><h3>AI 检查</h3>
+                                        <button data-filter="sampled">已抽检</button>
+                                        <button data-filter="sample_attention">抽检待核对</button>
                                         <button data-filter="ai_unresolved">未解决</button>
                                         <button data-filter="ai_fixed">已修复</button>
                                         <button data-filter="ai_confirmed">确认原译</button>
@@ -333,17 +387,38 @@
                         <button id="btn-ai-review-resume" class="btn btn-secondary btn-sm" hidden>继续任务</button>
                         <button id="btn-ai-review-rollback" class="btn btn-ghost btn-sm" hidden>撤销本次更改</button>
                     </div>
+                    <button id="btn-batch-undo" class="btn btn-ghost btn-sm" title="恢复这次批量确认，跳过后来编辑的条目" hidden>撤销批量确认</button>
                     <button id="btn-toggle-ai" class="btn btn-ghost btn-sm" aria-expanded="false" aria-controls="ai-review-panel">AI 检查选项</button>
                 </div>
+                <p class="review-delivery" id="review-delivery" role="status" hidden></p>
+                <dialog id="review-permission" aria-labelledby="review-permission-title" aria-describedby="review-permission-message">
+                    <form method="dialog">
+                        <h2 id="review-permission-title">这次将使用项目以外的模型</h2>
+                        <p id="review-permission-message"></p>
+                        <p class="hint">所列服务可能联网或计费。本窗口中，这个项目使用相同模型和连接时将直接执行。</p>
+                        <div class="button-row">
+                            <button value="cancel" autofocus class="btn btn-secondary">返回</button>
+                            <button value="allow" class="btn btn-primary">允许并继续</button>
+                        </div>
+                    </form>
+                </dialog>
                 <details class="panel ai-review-panel" id="ai-review-panel">
                     <summary class="ai-review-disclosure">AI 检查与修复（可选）<span id="ai-review-status" class="status-badge neutral">未开始</span></summary>
                     <div class="ai-review-scope-row">
-                        <div class="field"><label for="ai-review-scope">检查范围</label><select id="ai-review-scope"><option value="required" selected>需要处理的条目</option><option value="all">全部待检查条目</option><option value="filter">当前筛选与搜索结果</option></select></div>
-                        <p class="hint">只在点击后调用模型，可能产生用量。</p>
+                        <div class="field">
+                            <label for="ai-review-scope">检查范围</label>
+                            <select id="ai-review-scope">
+                                <option value="required" selected>需要处理的条目</option>
+                                <option value="all">全部待检查条目</option>
+                                <option value="filter">筛选结果中的待检查条目</option>
+                                <option value="sample">抽检高风险译文（最多 12 条）</option>
+                            </select>
+                        </div>
+                        <p id="ai-delivery-hint" class="hint">自动选择优先沿用项目模型。每条可附带最多 4 条上下文，可能产生多轮用量。</p>
                     </div>
                     <details class="ai-review-options"><summary>模型与检查选项</summary><div class="ai-review-controls">
-                        <div class="field"><label for="ai-review-model">主复核模型</label><select id="ai-review-model"><option value="auto">自动选择（推荐）</option></select></div>
-                        <div class="field"><label for="ai-verifier-model">验证模型</label><select id="ai-verifier-model"><option value="auto">自动选择不同模型</option></select></div>
+                        <div class="field"><label for="ai-review-model">主复核模型</label><select id="ai-review-model"><option value="auto">优先项目模型</option></select></div>
+                        <div class="field"><label for="ai-verifier-model">验证模型</label><select id="ai-verifier-model"><option value="auto">沿用复核模型</option></select></div>
                         <div class="field"><label for="ai-sensitive-model">敏感内容模型</label><select id="ai-sensitive-model"><option value="auto">自动选择已测试模型</option></select>
                             <div class="probe-actions">
                                 <button id="btn-ai-sensitive-test" type="button" class="btn btn-ghost btn-sm">测试成人内容兼容性</button>
@@ -357,6 +432,9 @@
                     <div class="ai-review-actions">
                         <button id="btn-ai-review-start" class="btn btn-primary">开始 AI 检查</button>
                         <button id="btn-ai-review-selected" class="btn btn-secondary" disabled>检查所选</button>
+                        <button id="btn-ai-estimate" class="btn btn-ghost">查看模型与用量</button>
+                        <button id="btn-review-sample" class="btn btn-secondary" title="抽查最多 12 条含否定、条件、数值、人名称呼或依赖上下文的已完成译文，不自动修改">抽检已完成译文</button>
+                        <button id="btn-view-sample" class="btn btn-ghost" hidden>查看抽检结果</button>
                     </div>
                     <div id="ai-review-progress" class="ai-review-progress" hidden>
                         <div class="progress-bar"><div id="ai-review-progress-fill" class="progress-fill"></div></div>
@@ -370,10 +448,15 @@
                             <div><h2>条目列表</h2><span id="review-queue-count">0 项</span></div>
                             <div class="queue-selection-actions">
                                 <label class="select-page-control"><input id="review-select-page" type="checkbox">全选本页</label>
-                                <span id="review-selected-count">已选 0 项</span>
+                                <button type="button" id="review-selected-count" class="btn btn-ghost btn-sm" title="查看全部所选或返回搜索结果" aria-pressed="false" hidden>已选 0 项</button>
                                 <button id="btn-review-clear-selection" class="icon-only btn btn-ghost btn-sm" disabled aria-label="取消全部勾选" title="取消全部勾选"><svg class="icon" aria-hidden="true" width="18" height="18"><use href="#icon-close"/></svg></button>
                                 <button id="btn-retry-selected" class="btn btn-secondary btn-sm" disabled>重试所选</button>
                                 <button id="btn-accept-selected" class="btn btn-secondary btn-sm" disabled>确认所选</button>
+                            </div>
+                            <div id="selection-warning" class="selection-warning" hidden>
+                                <span id="selection-warning-note" role="status"></span>
+                                <button type="button" id="btn-select-visible" class="btn btn-ghost btn-sm">仅保留当前结果</button>
+                                <button type="button" id="btn-review-selected" class="btn btn-ghost btn-sm">查看全部所选</button>
                             </div>
                         </div>
                         <div id="review-queue" class="review-queue"></div>
@@ -399,6 +482,19 @@
                                 <div class="text-block source"><label>日文原文</label><p id="editor-source" lang="ja"></p></div>
                                 <div class="text-block target"><label for="editor-target">简体中文译文</label><textarea id="editor-target" rows="6" spellcheck="false" aria-describedby="editor-save-note"></textarea><div id="editor-target-matches" class="target-search-matches" aria-label="译文搜索匹配" hidden></div></div>
                             </div>
+                            <details id="editor-reference" class="editor-reference" hidden>
+                                <summary>旧版原文和译文</summary>
+                                <div class="review-comparison">
+                                    <pre id="editor-reference-source" lang="ja"></pre>
+                                    <pre id="editor-reference-translation"></pre>
+                                </div>
+                                <button type="button" id="btn-use-reference" class="btn btn-secondary btn-sm">用旧译作草稿</button>
+                            </details>
+                            <div id="editor-sample" class="editor-sample" hidden>
+                                <strong id="editor-sample-note"></strong>
+                                <pre id="editor-sample-proposal"></pre>
+                                <button type="button" id="btn-use-proposal" class="btn btn-secondary btn-sm">用建议作草稿</button>
+                            </div>
                             <div class="editor-actions">
                                 <button id="btn-review-accept" class="btn btn-primary" title="Ctrl / ⌘ + Enter">人工确认并下一条</button>
                                 <button id="btn-retry-row" class="btn btn-secondary" aria-label="重试此条" title="重试此条"><svg class="icon" aria-hidden="true" width="18" height="18"><use href="#icon-refresh"/></svg>重试此条</button>
@@ -408,11 +504,15 @@
                             </div>
                             <p id="editor-save-note" class="hint" role="status" aria-live="polite"></p>
                             <div id="draft-conflict" class="draft-recovery" hidden>
-                                <strong>磁盘译文已变化，以下是上次的本机草稿</strong>
-                                <pre id="draft-conflict-text"></pre>
+                                <strong id="draft-conflict-title">译文已变化，你的草稿仍保留在本机</strong>
+                                <div class="review-comparison">
+                                    <div><b>项目中的译文</b><pre id="draft-conflict-live"></pre></div>
+                                    <div><b>我的草稿</b><pre id="draft-conflict-text"></pre></div>
+                                </div>
                                 <div class="button-row">
-                                    <button type="button" id="btn-use-draft" class="btn btn-secondary btn-sm">恢复为草稿</button>
-                                    <button type="button" id="btn-dismiss-draft" class="btn btn-ghost btn-sm">保留当前译文</button>
+                                    <button type="button" id="btn-use-draft" class="btn btn-secondary btn-sm">用我的草稿</button>
+                                    <button type="button" id="btn-dismiss-draft" class="btn btn-ghost btn-sm">保留项目译文</button>
+                                    <button type="button" id="btn-postpone-draft" class="btn btn-ghost btn-sm">稍后处理</button>
                                 </div>
                             </div>
                         </div>
@@ -477,6 +577,22 @@
                     </div>
                     <div id="history-busy-status" class="history-busy-status" role="status" aria-live="polite" hidden><span class="review-busy-spinner"></span><span>正在处理历史记录…</span></div>
                     <div id="history-list" class="history-list"><div class="empty-state compact">正在加载历史</div></div>
+                    <dialog id="compare-dialog" aria-labelledby="compare-heading">
+                        <div class="version-head"><h2 id="compare-heading">比较译文与断点</h2>
+                            <button type="button" id="close-compare" class="btn btn-ghost btn-sm">稍后处理</button>
+                        </div>
+                        <p id="compare-info" role="status"></p>
+                        <div id="compare-rows" tabindex="0" aria-label="译文差异"></div>
+                        <div class="version-head" id="compare-pages">
+                            <button type="button" id="compare-back" class="btn btn-ghost btn-sm">上一页</button>
+                            <button type="button" id="compare-next" class="btn btn-ghost btn-sm">下一页</button>
+                        </div>
+                        <p class="hint">所选版本会用于全部差异行，另一版单独保存在项目历史中。</p>
+                        <div class="version-head">
+                            <button type="button" id="use-checkpoint" class="btn btn-primary">恢复断点译文</button>
+                            <button type="button" id="use-output" class="btn btn-secondary">将文件差异保存为草稿</button>
+                        </div>
+                    </dialog>
                     <dialog id="history-purge" aria-labelledby="purge-heading" aria-describedby="purge-impact">
                         <form method="dialog">
                             <h2 id="purge-heading">彻底删除这个项目？</h2>
@@ -654,23 +770,30 @@
                                 <summary>模型效果与速度</summary>
                                 <div class="model-picker-heading">
                                     <div>
-                                        <h3>模型评测与自动分配</h3>
+                                        <h3>评测所选模型</h3>
                                     </div>
                                     <div class="model-picker-actions">
-                                        <select id="benchmark-mode" aria-label="Benchmark 深度">
-                                            <option value="quick" selected>快速 · 每模型 6 次</option>
-                                            <option value="standard">标准 · 每模型 10 次</option>
-                                            <option value="deep">深度 · 每模型 30 次</option>
+                                        <select id="benchmark-mode" aria-label="评测方式">
+                                            <option value="quick">快速 · 6 条单测</option>
+                                            <option value="standard" selected>标准 · 40 条分批</option>
+                                            <option value="deep">深度 · 40 条 × 3 轮</option>
                                         </select>
-                                        <button id="btn-benchmark-start" type="button" class="btn btn-primary btn-sm">测试已启用模型</button>
+                                        <button id="btn-benchmark-start" type="button" class="btn btn-primary btn-sm" aria-describedby="benchmark-plan">开始评测</button>
                                         <button id="btn-benchmark-cancel" type="button" class="btn btn-secondary btn-sm" hidden>停止</button>
                                     </div>
                                 </div>
+                                <div class="benchmark-picker">
+                                    <select id="benchmark-add" aria-label="添加要评测的模型"></select>
+                                    <button id="btn-benchmark-all" class="btn btn-ghost btn-sm" type="button">全选</button>
+                                    <button id="btn-benchmark-clear" class="btn btn-ghost btn-sm" type="button">清空</button>
+                                    <div id="benchmark-selected" aria-label="已选择的评测模型"></div>
+                                </div>
+                                <p class="hint" id="benchmark-plan" aria-live="polite"></p>
                                 <div id="benchmark-progress" class="benchmark-progress" hidden>
                                     <div><span class="probe-actions"><i class="activity-spinner" aria-hidden="true"></i><span id="benchmark-progress-label">准备中</span></span><strong id="benchmark-progress-value">0%</strong></div>
                                     <div class="progress-track"><span id="benchmark-progress-bar"></span></div>
                                 </div>
-                                <div id="benchmark-empty" class="model-empty">测试会产生模型用量。可先在模型管理中勾选少量候选模型，再选择快速测试。</div>
+                                <div id="benchmark-empty" class="model-empty" role="status" hidden></div>
                                 <div id="benchmark-results" hidden></div>
                             </details>
 
@@ -709,6 +832,7 @@
 <div id="toast-region" class="toast-region" aria-live="polite"></div>
 <script defer src="/static/js/core.js"></script>
 <script defer src="/static/js/profiles.js"></script>
+<script defer src="/static/js/versions.js"></script>
 <script defer src="/static/js/translate.js"></script>
 <script defer src="/static/js/export.js"></script>
 <script defer src="/static/js/review.js"></script>

@@ -1,4 +1,6 @@
 from __future__ import annotations
+
+from translation.batching.interruption import check_service
 import json
 from typing import Any, Callable, TYPE_CHECKING
 from translation.batching import (
@@ -227,7 +229,7 @@ def _parent_repair_child_payload(
     """Validate an extracted parent line as an ordinary child translation."""
     source = str(candidate["source"])
     translated = pipeline.glossary.apply_post_translation(source, str(translated))
-    translated = apply_source_conditioned_fixes(source, translated)
+    translated = apply_source_conditioned_fixes(source, translated, term_hits=candidate.get("term_hits", ()))
     issues = translation_issues(
         source,
         translated,
@@ -486,6 +488,7 @@ def _retry_content_group(
             model=quality_model,
         )
     except Exception as exc:
+        check_service()
         if _is_content_rejection(exc) and len(candidates) > 1 and depth < max_depth:
             mid = len(candidates) // 2
             payloads: dict[int, tuple[str, str, list[dict[str, Any]]]] = {}

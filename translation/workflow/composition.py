@@ -74,7 +74,7 @@ def _repair_copied_context_lines(
         return
 
     cfg = pipeline._batch_translation_config()
-    model = str(cfg.get("api_quality_model") or pipeline.model)
+    model = str(cfg.get("api_quality_model") or pipeline.model) if cfg.get("api_model_routing_enabled") else pipeline.model
     options = default_batch_options(cfg)
     records: list[dict[str, Any]] = []
     entries = checkpoint.load_progress(file_path, share_model_configuration=True)
