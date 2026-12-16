@@ -375,3 +375,38 @@ def test_ui_v2_removes_misleading_controls_and_exposes_workspaces():
     assert "window.evaluate_js" not in desktop_script
     assert "capture_dropped_files" in desktop_script
     assert "DOMEventHandler" in desktop_script
+
+
+def test_desktop_glass_assets_are_served_locally():
+    import xml.etree.ElementTree as ET
+    from app.main import app
+
+    with TestClient(app) as client:
+        html = client.get("/").text
+        assert 'href="/static/css/glass.css"' in html
+        css = client.get("/static/css/glass.css")
+        assert css.status_code == 200 and 'url("/static/art/lake.svg")' in css.text
+        assert "prefers-reduced-transparency" in css.text and "forced-colors" in css.text
+        response = client.get("/static/art/lake.svg")
+        assert response.headers["content-type"].startswith("image/svg+xml")
+        svg = ET.fromstring(response.content)
+        assert all(not v.startswith(("http:", "https:", "//")) for node in svg.iter()
+                   for name, v in node.attrib.items() if name.endswith("href"))
+
+
+def test_readmes_share_valid_desktop_screenshots():
+    import re
+    import struct
+
+    root = Path(__file__).resolve().parents[1]
+    screenshots = []
+    for name in ("README.md", "README_EN.md"):
+        text = (root / name).read_text(encoding="utf-8")
+        screenshots.append(set(re.findall(r"!\[[^\]]+\]\((docs/screenshots/[^)]+\.png)\)", text)))
+    assert screenshots[0] == screenshots[1] and len(screenshots[0]) >= 3
+    for relative in screenshots[0]:
+        with (root / relative).open("rb") as image:
+            header = image.read(24)
+        assert header[:8] == b"\x89PNG\r\n\x1a\n"
+        width, height = struct.unpack(">II", header[16:])
+        assert width >= 800 and height >= 600

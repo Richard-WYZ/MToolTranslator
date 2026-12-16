@@ -165,6 +165,50 @@ def test_confirmed_term_backfill_refreshes_search_and_keeps_original_keys(term_f
     assert output["アリス画像.png"] == "アリス画像.png"
 
 
+@pytest.mark.parametrize("origin", ["imported", "incremental"])
+@pytest.mark.parametrize("action", ["edit", "promote"])
+def test_imported_glossary_updates_stay_offline(tmp_path, monkeypatch, origin, action):
+    from app.routes.glossary import create_router as glossary_router
+    from translation.input import load_json_items
+    from translation.workflow import pipeline
+
+    def unexpected_pipeline(*args, **kwargs):
+        pytest.fail("An import without a selected model must never create an inference pipeline")
+
+    monkeypatch.setattr(pipeline, "TranslationPipeline", unexpected_pipeline)
+    monkeypatch.setattr(checkpoint, "CHECKPOINT_DIR", str(tmp_path / "checkpoints"))
+    path = str(tmp_path / "ManualTransFile.json")
+    pairs = [("アリス", "爱丽丝"), ("アリスが来た。", "爱丽丝来了。"), ("アリスが笑った。", "她笑了。")]
+    write_json_items(pairs, path)
+    records = [dict(original=key, translated=value, status="translated") for key, value in pairs]
+    records[-1]["manual_review"] = dict(action="accept", source=pairs[-1][0], translation=pairs[-1][1])
+    checkpoint.initialize_import(path, records, model=origin,
+                                 write_output=lambda: write_json_items(pairs, translated_path(path)))
+    glossary = Glossary(file_path=checkpoint.get_glossary_path(path))
+    if action == "edit":
+        glossary.add("アリス", "爱丽丝", manual=True)
+    else:
+        glossary.candidates["アリス"] = {
+            "status": "candidate", "type": "person", "target": "爱丽丝", "targets": {"爱丽丝": 2},
+        }
+    glossary.save()
+    app = FastAPI()
+    app.include_router(glossary_router(base_dir=tmp_path, tasks={}))
+    payload = dict(file_path=path, source="アリス", target="艾莉丝")
+    with TestClient(app) as client:
+        preview = client.get("/api/glossary/occurrences", params=payload).json()
+        assert preview["local_only"] and preview["affected_count"] == 2
+        assert preview["items"][-1]["effect"] == "manual"
+        result = (client.put("/api/glossary/dynamic/アリス", json=payload) if action == "edit"
+                  else client.post("/api/glossary/promote", json=payload))
+        assert result.status_code == 200, result.text
+        assert result.json()["updated_cells"] == 2
+    assert load_json_items(translated_path(path)) == [("アリス", "艾莉丝"), *pairs[1:]]
+    assert checkpoint.get_entry(path, 1, 0)["glossary_pending_sources"] == ["アリス"]
+    assert checkpoint.get_entry(path, 2, 0)["manual_review"] == records[-1]["manual_review"]
+    assert checkpoint.load_checkpoint(path)["model"] == origin
+
+
 def test_ai_filtered_search_limits_model_and_deterministic_work(search_file, monkeypatch):
     items = ai_review_tasks.build_ai_review_items(search_file, scope="filter", filter_name="all", query="特别", search_scope="target")
     assert [item["row"] for item in items] == [35]

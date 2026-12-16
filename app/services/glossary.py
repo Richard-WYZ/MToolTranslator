@@ -9,6 +9,12 @@ from app.services.translation_task_service import task_for_file
 from app.services.translation_tasks import TranslationTask
 
 
+def _local_term_update(project_model: str | None) -> bool:
+    # These are project origins, never model IDs. Otherwise the transport
+    # would silently fall back to the provider selected in global settings.
+    return not project_model or project_model in {"imported", "incremental"}
+
+
 def get_task_for_file(tasks: MutableMapping[str, TranslationTask], file_path: str) -> TranslationTask | None:
     return task_for_file(tasks, file_path)
 
@@ -89,6 +95,7 @@ def glossary_occurrences(
         offset = ((len(matches) - 1) // limit) * limit
     aliases = list((info.get("targets") or {}).keys()) if isinstance(info.get("targets"), dict) else []
     term = {"source": source, "target": proposed, "aliases": [old_target, *aliases]}
+    local_only = _local_term_update(ctx.get("project_model"))
 
     def effect(row: int) -> str:
         entry = ctx["cp_entries"].get(f"{row}_0", {}) or {}
@@ -96,6 +103,8 @@ def glossary_occurrences(
         status = columns[0].get("status", "pending") if columns else "pending"
         if status == "preserved":
             return "preserved"
+        if checkpoint.manual_review_matches(entry, ctx["source_texts"][row]):
+            return "manual"
         if entry.get("entry_classification") == "composed_multiline":
             return "derived"
         if status == "pending" or not entry:
@@ -122,7 +131,7 @@ def glossary_occurrences(
         "affected_count": sum(effect(row) == "revalidate" for row, _ in matches),
         "offset": offset, "limit": limit, "items": items,
         "target_valid": bool(proposed) and glossary._passes_term_review(source, proposed, str(info.get("type") or "proper_noun")),
-        "preview_only": True,
+        "preview_only": True, "local_only": local_only,
     }
 
 
@@ -181,17 +190,19 @@ def apply_term_edit_to_outputs(
         from translation.workflow.pipeline import TranslationPipeline
 
         task = get_task_for_file(tasks, file_path)
-        cp = checkpoint.load_checkpoint(file_path)
-        pipeline = TranslationPipeline(
-            model=(task.model if task else cp.get("model")) or None,
-            glossary=glossary,
-            prompt_style=(task.prompt_style if task else cp.get("prompt_style")) or "professional",
-            batch_config_override=task.batch_config_override if task else None,
-        )
-        repair_pending_glossary_entries(
-            pipeline, file_path, items, update_output_cell=update_cell,
-        )
-        _recompose_affected_parents(file_path, items, changed_rows)
+        cp = checkpoint.load_checkpoint(file_path, share_model_configuration=True)
+        model = cp.get("model")
+        if not _local_term_update(model):
+            pipeline = TranslationPipeline(
+                model=task.model if task else model,
+                glossary=glossary,
+                prompt_style=(task.prompt_style if task else cp.get("prompt_style")) or "professional",
+                batch_config_override=task.batch_config_override if task else None,
+            )
+            repair_pending_glossary_entries(
+                pipeline, file_path, items, update_output_cell=update_cell,
+            )
+            _recompose_affected_parents(file_path, items, changed_rows)
     if items is not None and changed_rows:
         write_json_items(items, trans_path)
     from app.services.review import invalidate_review_cache
