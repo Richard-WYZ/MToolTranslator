@@ -3,6 +3,7 @@ from __future__ import annotations
 from typing import Any, Callable, TYPE_CHECKING
 
 import translation.checkpoint as checkpoint
+from translation.batching.interruption import check_service, interrupt
 from translation.batching import (
     BatchJob,
     collect_json_batch_candidates,
@@ -126,16 +127,21 @@ def batch_translate_call(
 ) -> str:
     batch_cfg = batch_cfg or batch_translation_config()
     timeout = int(batch_cfg.get("timeout", 300))
-    return translate_once_func(
-        model,
-        payload,
-        system_prompt=system_prompt,
-        terminology=None,
-        timeout=timeout,
-        options=options,
-        think=think_setting(),
-        response_format=batch_cfg.get("response_format"),
-    )
+    check_service()
+    try:
+        return translate_once_func(
+            model,
+            payload,
+            system_prompt=system_prompt,
+            terminology=None,
+            timeout=timeout,
+            options=options,
+            think=think_setting(),
+            response_format=batch_cfg.get("response_format"),
+        )
+    except Exception as exc:
+        interrupt(exc)
+        raise
 
 
 def translate_api_batch_job(pipeline: TranslationPipeline, job: BatchJob) -> dict[int, str]:
@@ -218,6 +224,7 @@ def translate_single_candidate_after_batch_failure(
                 translated_raw,
             )
         except Exception as fallback_exc:
+            check_service()
             translated = candidate["source"]
             status = "review_required"
             issues = [{

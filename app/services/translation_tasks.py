@@ -41,6 +41,7 @@ class TranslationTask:
             "status": "idle",
         }
         self.error: Optional[str] = None
+        self.interruption = ""
         self.runtime: TranslationRuntime | None = None
         self.review_summary: dict[str, int] = {}
         self.has_unexported_result = False
@@ -51,11 +52,24 @@ class TranslationTask:
         self._lock = threading.Lock()
         self._cancel_requested = False
         self._pause_requested = False
+        self._paused_at = self._paused_seconds = 0.0
+        self._reused = self._local = 0
+        self._queued = self._resolved = 0
         self.completion_verified = False
 
     def _update_progress(self, payload: Dict[str, Any]) -> None:
         with self._lock:
             self.updated_at = time.time()
+            status = payload.get("status", "")
+            if status == "queued":
+                self._queued += 1
+            elif int(payload.get("processed", 0)) > self.progress.get("current", 0):
+                if status == "resumed":
+                    self._reused += 1
+                elif status == "preserved":
+                    self._local += 1
+                elif status in {"translated", "review_required"}:
+                    self._resolved += 1
             self.progress = {
                 "current": payload.get("processed", 0),
                 "total": payload.get("total", 0),
@@ -79,6 +93,9 @@ class TranslationTask:
             has_unexported_result = self.has_unexported_result
             completion_verified = self.completion_verified
             runtime = self.runtime
+            reused, local = self._reused, self._local
+            paused_at, paused_seconds = self._paused_at, self._paused_seconds
+            resolved, queued = self._resolved, self._queued
 
         # Keep observers outside the task lock. This in-memory usage snapshot
         # cannot write the checkpoint or block progress callbacks.
@@ -87,8 +104,12 @@ class TranslationTask:
         elapsed = max(0.0, now - started_at) if started_at else 0.0
         completed = int(progress.get("current", 0) or 0)
         total = int(progress.get("total", 0) or 0)
-        rate = completed / elapsed if elapsed > 0 else 0.0
+        seconds = elapsed - paused_seconds - (max(0.0, now - paused_at) if paused_at else 0.0)
+        # Resuming 20,000 old entries in one second tells us nothing about
+        # how fast the model can handle the next 100 lines.
+        rate = resolved / seconds if seconds > 0 else 0.0
         remaining = max(0, total - completed)
+        progress.update(reused=reused, local=local, processed_this_run=resolved)
         progress["status"] = task_status
         progress["token_usage"] = token_usage
         revision_paths = (
@@ -106,7 +127,9 @@ class TranslationTask:
         progress["workspace_revision"] = ":".join(map(file_revision, revision_paths))
         progress["elapsed_seconds"] = round(elapsed, 1)
         progress["entries_per_minute"] = round(rate * 60, 1)
-        progress["eta_seconds"] = round(remaining / rate, 1) if rate > 0 and task_status == "running" else None
+        progress["eta_seconds"] = round(remaining / rate, 1) if (
+            rate > 0 and task_status == "running" and (not queued or progress.get("cell_status") != "queued")
+        ) else None
         progress["phase"] = self._phase(progress)
         progress["profile"] = dict(self.profile_summary)
         progress["completion_verified"] = completion_verified
@@ -127,6 +150,7 @@ class TranslationTask:
         return {
             "task_id": self.task_id,
             "error": error,
+            "interruption": self.interruption,
             "review_summary": review_summary,
             **progress,
         }
@@ -169,6 +193,7 @@ class TranslationTask:
             if self.status not in ("starting", "running"):
                 return
             self._pause_requested = True
+            self._paused_at = time.time()
             runtime = self.runtime
             self.status = "paused"
             if runtime:
@@ -179,6 +204,9 @@ class TranslationTask:
             if self.status != "paused":
                 return
             self._pause_requested = False
+            if self._paused_at:
+                self._paused_seconds += max(0.0, time.time() - self._paused_at)
+                self._paused_at = 0.0
             runtime = self.runtime
             # Before runtime initialization, leave the worker in starting so
             # it can apply the updated control state once it is constructed.
@@ -223,6 +251,8 @@ class TranslationTask:
 
     def _run(self) -> None:
         try:
+            from app.services.versions import prepare_run
+            prepare_run(self.file_path, self.batch_config_override.get("resume_mode", "auto"), self.model)
             runtime = TranslationRuntime(TranslationRequest(
                 file_path=self.file_path,
                 model=self.model,
@@ -261,16 +291,30 @@ class TranslationTask:
                 self.progress["percentage"] = 100.0
                 self.progress["status"] = "completed"
         except TranslationCancelled:
+            summary = self._partial_summary()
             with self._lock:
                 self.status = "cancelled"
+                self.review_summary = summary
                 self.finished_at = time.time()
                 self.has_unexported_result = True
         except Exception as exc:
+            reason = getattr(exc, "reason_code", "")
+            summary = self._partial_summary()
             with self._lock:
                 self.status = "error"
+                self.review_summary = summary
+                self.interruption = reason
                 self.finished_at = time.time()
-                self.error = str(exc)
+                self.error = str(getattr(exc, "detail", None) or exc)
                 self.has_unexported_result = True
+
+    def _partial_summary(self) -> dict[str, int]:
+        """Use durable totals even if cancellation happened between callbacks."""
+        from translation.review import build_review_summary
+        try:
+            return build_review_summary(self.file_path).as_dict()
+        except (OSError, ValueError, TypeError, AttributeError, KeyError, RuntimeError):
+            return dict(self.review_summary)
 
     def _validate_completion(self, result: Any) -> int:
         """Return the verified entry count or raise instead of faking 100%."""
@@ -291,14 +335,17 @@ class TranslationTask:
         if [key for key, _ in output_items] != [key for key, _ in original_items]:
             raise RuntimeError("输出文件的原文键或键顺序发生变化")
 
-        cp_data = checkpoint.load_checkpoint(self.file_path)
+        cp_data = checkpoint.load_checkpoint(self.file_path, share_model_configuration=True)
         cp_entries = cp_data.get("entries", {})
         if not isinstance(cp_entries, dict):
             raise RuntimeError("检查点条目结构无效")
         incomplete: list[int] = []
         for row in range(len(original_items)):
             entry = cp_entries.get(f"{row}_0")
-            if not isinstance(entry, dict) or not checkpoint.is_completed_status(str(entry.get("status", ""))):
+            if (not isinstance(entry, dict) or not checkpoint.is_completed_status(str(entry.get("status", "")))
+                    or entry.get("pending_retranslation")
+                    or entry.get("original") != original_items[row][0]
+                    or entry.get("translated") != output_items[row][1]):
                 incomplete.append(row)
                 if len(incomplete) >= 5:
                     break

@@ -2,19 +2,22 @@ from __future__ import annotations
 
 import threading
 import time
+from collections import Counter
 from datetime import datetime, timezone
 from typing import Any, Callable
 
-from translation.benchmark.scoring import aggregate_model, recommend_profiles, score_output
+from translation.benchmark.batches import BATCH_SIZE, STOP_MODEL_REASONS, measure_batches
+from translation.benchmark.scoring import (
+    MIN_ACCEPTANCE_RATE, MIN_QUALITY, MIN_SUCCESS_RATE, aggregate_model, recommend_profiles, score_output,
+)
 from translation.benchmark.suite import SUITE_VERSION, BenchmarkCase, cases_for_mode
 from translation.models import connection_scope, translate_once
 from translation.models.transport import OperationCancelled
-from translation.usage import UsageTracker, use_tracker
+from translation.usage import BudgetExceeded, UsageTracker, use_tracker
 
 
 ProgressCallback = Callable[[dict[str, Any]], None]
 ErrorClassifier = Callable[[Exception], dict[str, Any]]
-_STOP_MODEL_REASONS = {"quota_exhausted", "authentication", "region_restricted", "model_not_found"}
 
 
 def run_benchmark(
@@ -25,6 +28,7 @@ def run_benchmark(
     cancel_event: threading.Event | None = None,
     progress_callback: ProgressCallback | None = None,
     error_classifier: ErrorClassifier | None = None,
+    budget: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     cases, repetitions = cases_for_mode(mode)
     total = len(cases) * repetitions * len(models)
@@ -33,46 +37,61 @@ def run_benchmark(
     blocked: set[str] = set()
     per_model: dict[str, list[dict[str, Any]]] = {model: [] for model in models}
     started = time.perf_counter()
-    usage_tracker = UsageTracker()
+    timings = {model: 0.0 for model in models}
+    metrics = {model: Counter() for model in models}
+    tokens = {model: Counter() for model in models}
+    quick = mode == "quick"
 
+    def check_stop() -> None:
+        if cancel_event and cancel_event.is_set():
+            raise BenchmarkCancelled()
+
+    def announce(count: int, case_id: str) -> None:
+        check_stop()
+        if progress_callback:
+            progress_callback({
+                "completed": completed + count, "skipped": skipped, "total": total,
+                "model": model if case_id else "", "case_id": case_id,
+            })
+        check_stop()
+
+    usage_tracker = UsageTracker(budget=budget, check_admission=check_stop)
     with use_tracker(usage_tracker), connection_scope():
         for repetition in range(repetitions):
-            for case in cases:
+            for group in ([(case,) for case in cases] if quick else [cases]):
                 for model in models:
-                    if cancel_event and cancel_event.is_set():
-                        raise BenchmarkCancelled()
+                    check_stop()
                     if model in blocked:
-                        skipped += 1
+                        skipped += len(group)
                         continue
-                    # Announce what is actually running, including a slow first
-                    # request. The counter reflects finished samples only.
-                    if progress_callback:
-                        progress_callback({
-                            "completed": completed,
-                            "skipped": skipped,
-                            "total": total,
-                            "model": model,
-                            "case_id": case.case_id,
-                        })
-                    if cancel_event and cancel_event.is_set():
-                        raise BenchmarkCancelled()
-                    sample = _run_sample(model, case, repetition, error_classifier)
-                    if cancel_event and cancel_event.is_set():
-                        raise BenchmarkCancelled()
-                    per_model[model].append(sample)
-                    if sample.get("reason_code") in _STOP_MODEL_REASONS:
+                    baseline = usage_tracker.counts()
+                    begin = time.perf_counter()
+                    if quick:
+                        announce(0, group[0].case_id)
+                        samples = [_run_sample(model, group[0], repetition, error_classifier)]
+                    else:
+                        samples, counts = measure_batches(
+                            model, group, repetition, translate=translate_once, classify=error_classifier,
+                            check_stop=check_stop, announce=announce,
+                        )
+                        metrics[model].update(counts)
+                    check_stop()
+                    timings[model] += time.perf_counter() - begin
+                    tokens[model].update({key: value - baseline[key] for key, value in usage_tracker.counts().items()})
+                    per_model[model].extend(samples)
+                    if any(sample.get("reason_code") in STOP_MODEL_REASONS for sample in samples):
                         blocked.add(model)
-                    completed += 1
+                    completed += len(samples)
+                    skipped += len(group) - len(samples)
 
-    if progress_callback:
-        progress_callback({"completed": completed, "skipped": skipped, "total": total, "model": "", "case_id": ""})
-    if cancel_event and cancel_event.is_set():
-        raise BenchmarkCancelled()
-
+    announce(0, "")
     results = []
     for model in models:
         samples = per_model[model]
-        result = aggregate_model(model, samples, protocol=_protocol_for_model(model))
+        result = aggregate_model(
+            model, samples, protocol=_protocol_for_model(model), wall_seconds=timings[model], usage=dict(tokens[model]),
+        )
+        result.update(metrics[model])
         result["skipped_samples"] = len(cases) * repetitions - len(samples)
         # Present the most recent actual issue, without counting skipped
         # samples as attempts or persisting a provider response.
@@ -87,11 +106,15 @@ def run_benchmark(
         "provider": provider,
         "models": models,
         "mode": mode,
+        "batch_size": 1 if quick else BATCH_SIZE,
+        "concurrency": 1 if quick or provider == "ollama" else 2,
         "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "elapsed_seconds": round(time.perf_counter() - started, 3),
         "weights": {"quality": 0.65, "speed": 0.35, "reliability": "gate"},
         "reliability_gate": {
-            "minimum_success_rate": 0.95,
+            "minimum_quality_score": MIN_QUALITY,
+            "minimum_success_rate": MIN_SUCCESS_RATE,
+            "minimum_acceptance_rate": MIN_ACCEPTANCE_RATE,
             "maximum_critical_failures": 0,
         },
         "score_method": "deterministic semantic concept coverage plus structural quality rules",
@@ -128,6 +151,8 @@ def _run_sample(
         )
     except OperationCancelled:
         raise BenchmarkCancelled() from None
+    except BudgetExceeded:
+        raise
     except Exception as exc:
         diagnosis = error_classifier(exc) if error_classifier else {}
         error = diagnosis.get("reason_label") or "模型请求失败"

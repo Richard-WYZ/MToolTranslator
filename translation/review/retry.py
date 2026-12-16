@@ -10,6 +10,7 @@ from typing import Any, Callable, Iterable
 from translation.batching import BatchTranslationError, reindex_candidates, translate_batch
 from translation.classification import deterministic_translation
 from translation.protection.layout import restore_message_field
+from translation.review.stage import raise_if_stopped
 
 LOCAL_REPAIR_MODEL = "deterministic:repair"
 
@@ -37,15 +38,14 @@ def _request(batch: list[dict], model: str, translator: Callable) -> tuple[dict[
     except BatchTranslationError as exc:
         return exc.partial_results, "模型返回的格式不完整，试试单条重译"
     except Exception as exc:
+        raise_if_stopped(exc)
         # Never copy provider responses or credentials to persistent review data.
         if getattr(exc, "content_rejected", False):
             return {}, "服务商拒绝了本批内容，可选择其他模型"
         code = getattr(exc, "status_code", None) or getattr(getattr(exc, "response", None), "status_code", None)
-        if getattr(exc, "quota_exhausted", False):
-            hint = "模型额度已用完，已停止后续请求"
-        elif code == 429:
+        if code == 429:
             hint = "服务商正在限流，请稍后继续"
-        elif code in {400, 401, 402, 403, 404}:
+        elif code == 400:
             hint = "请检查服务地址、密钥、余额与模型"
         else:
             hint = "请检查连接或稍后继续"

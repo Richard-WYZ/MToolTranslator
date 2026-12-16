@@ -3,7 +3,7 @@ from __future__ import annotations
 from bisect import bisect_left
 from typing import Any, Mapping, MutableMapping
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, Body, HTTPException, Query
 from app.schemas import ReviewBatchSaveRequest, ReviewSaveRequest
 from app.services.review import (
     build_review_row,
@@ -31,11 +31,33 @@ def create_router(
         query: str = Query(""),
         scope: str = Query("both"),
     ):
+        return _review_page(file_path, offset, limit, filter, query, scope)
+
+    @router.post("/api/review/list")
+    def get_selection_page(
+        rows: list[int] = Body(...),
+        file_path: str = Query(...),
+        offset: int = Query(0),
+        limit: int = Query(20),
+        filter: str = Query("all"),
+        query: str = Query(""),
+        scope: str = Query("both"),
+        selected_only: bool = Query(False),
+    ):
+        return _review_page(file_path, offset, limit, filter, query, scope, rows, selected_only)
+
+    def _review_page(file_path, offset, limit, filter, query, scope, rows=None, selected_only=False):
         ctx = load_review_context(file_path)
         if ctx["total_rows"] == 0:
             raise HTTPException(status_code=404, detail="File has no data")
         limit = max(1, min(int(limit), 100))
         matched_rows = matching_review_rows(ctx, filter, query, scope)
+        selection = {}
+        if rows is not None:
+            valid = sorted(set(rows).intersection(ctx["rows_by_filter"]["issues"]))
+            selection = {"valid_selection": valid, "outside_selection": sorted(set(valid).difference(matched_rows))}
+            if selected_only:
+                matched_rows = valid
         offset = max(0, int(offset))
         if offset >= len(matched_rows):
             offset = (max(0, len(matched_rows) - 1) // limit) * limit
@@ -50,7 +72,8 @@ def create_router(
             "offset": offset,
             "limit": limit,
             "matched_total": len(matched_rows),
-            "retry_total": len(ctx["retryable_rows"].intersection(matched_rows)),
+            "retry_total": 0 if selected_only else len(ctx["retryable_rows"].intersection(matched_rows)),
+            **selection,
             **review_totals(ctx),
             "items": [build_review_row(ctx, row) for row in page_rows],
         }
@@ -110,7 +133,15 @@ def create_router(
 
     @router.post("/api/review/batch-save")
     def batch_save_review(req: ReviewBatchSaveRequest):
-        return save_review_edits(req.file_path, req.edits, tasks=tasks, ai_review_tasks=ai_review_tasks)
+        return save_review_edits(
+            req.file_path, req.edits, tasks=tasks, ai_review_tasks=ai_review_tasks, remember_batch=True,
+        )
+
+    @router.post("/api/review/batch-undo")
+    def undo_batch_review(file_path: str = Body(...), batch_id: str = Body(..., min_length=1)):
+        return save_review_edits(
+            file_path, [], tasks=tasks, ai_review_tasks=ai_review_tasks, undo_id=batch_id,
+        )
 
     @router.get("/api/review/stats")
     def get_review_stats(file_path: str = Query(...)):

@@ -86,13 +86,14 @@ def repair_pending_glossary_entries(
     """Retranslate affected leaves with the new glossary, preserving failed rows."""
     pending = [
         entry for entry in checkpoint.load_progress(file_path, share_model_configuration=True).values()
-        if isinstance(entry, dict) and entry.get("glossary_pending_sources")
+        if isinstance(entry, dict) and entry.get("glossary_pending_sources") and not entry.get("pending_retranslation")
     ]
     if not pending:
         return 0
     batch_cfg = pipeline._batch_translation_config()
-    model = str(batch_cfg.get("api_quality_model") or pipeline.model)
-    has_verifier = any(
+    routed = bool(batch_cfg.get("api_model_routing_enabled"))
+    model = str(batch_cfg.get("api_quality_model") or pipeline.model) if routed else pipeline.model
+    has_verifier = routed and any(
         candidate and str(candidate) != model
         for candidate in (batch_cfg.get("api_fast_model"), batch_cfg.get("api_quality_model"))
     )

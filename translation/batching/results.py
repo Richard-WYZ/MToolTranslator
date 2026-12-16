@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from typing import Any, Callable
 
+from translation.checkpoint.live import LiveRows
+
 
 def apply_batch_translation_results(
     *,
@@ -28,7 +30,6 @@ def apply_batch_translation_results(
     for candidate in candidates:
         translated, status, issues = translated_payloads[candidate["idx"]]
         key, _value = translated_items[candidate["idx"]]
-        translated_items[candidate["idx"]] = (key, translated)
         record = {
             "row": candidate["idx"],
             "col": 0,
@@ -40,6 +41,19 @@ def apply_batch_translation_results(
             "mtool": mtool,
             "entry_classification": candidate.get("entry_classification", "model_text"),
         }
+        if isinstance(translated_items, LiveRows):
+            record = translated_items.protect(record)
+            if record is None:
+                # A hand edit won the race while this request was pending.
+                processed_targets += 1
+                emit_progress(
+                    progress_callback, file_path, candidate["idx"], 0, "resumed",
+                    processed_targets, total_targets, original_text=key,
+                    translated_text=translated_items[candidate["idx"]][1],
+                )
+                continue
+            translated = record["translated"]
+        translated_items[candidate["idx"]] = (key, translated)
         if batch_id is not None:
             record["batch_id"] = batch_id
         if model_identifier is not None:
@@ -108,6 +122,10 @@ def apply_batch_translation_results(
     seen_terms: set[tuple[str, str]] = set()
     for candidate in candidates:
         translated, _status, _issues = translated_payloads[candidate["idx"]]
+        if (_status == "review_required" or (
+            isinstance(translated_items, LiveRows) and candidate["idx"] in translated_items.edits
+        )):
+            continue
         confirmed_terms = glossary.auto_extract(candidate["source"], translated)
         if confirmed_terms:
             glossary_changed = True

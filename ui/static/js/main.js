@@ -21,6 +21,7 @@ function bindEvents() {
     el("btn-stop-refresh").addEventListener("click", function () { stopModelOperation(); });
     bindSettingsEvents();
     bindConnectionEvents();
+    bindProjectVersions();
 
     var zone = el("upload-zone");
     zone.addEventListener("click", function (event) {
@@ -54,6 +55,7 @@ function bindEvents() {
     el("file-input").addEventListener("change", function () { handleFile(this.files[0]); });
     el("btn-remove-file").addEventListener("click", chooseSourceFile);
     el("btn-check-existing").addEventListener("click", inspectExistingTranslations);
+    el("btn-fill-existing").addEventListener("click", function () { inspectExistingTranslations({fill: true}); });
     el("btn-clear-file").addEventListener("click", async function () { if (await ensureCanReplaceFile()) resetFile(); });
     el("btn-preview-toggle").addEventListener("click", function () {
         el("preview-wrap").hidden = !el("preview-wrap").hidden;
@@ -136,9 +138,6 @@ function bindEvents() {
     el("btn-ai-review-stop").addEventListener("click", stopAIReview);
     el("btn-ai-review-resume").addEventListener("click", resumeAIReview);
     el("btn-ai-review-rollback").addEventListener("click", rollbackAIReview);
-    ["ai-review-model", "ai-verifier-model", "ai-sensitive-model"].forEach(function (id) {
-        el(id).addEventListener("change", function () { localStorage.setItem("lgt." + id, this.value); });
-    });
     el("ai-auto-retry").addEventListener("change", function () {
         localStorage.setItem("lgt.aiAutoRetry", this.checked ? "1" : "0");
     });

@@ -43,7 +43,7 @@ def build_review_summary(file_path: str, *, data: dict[str, Any] | None = None) 
     final_entries = 0
     derived = 0
     for entry in entries:
-        if not isinstance(entry, dict):
+        if not isinstance(entry, dict) or entry.get("pending_retranslation"):
             continue
         status = checkpoint.normalize_status(str(entry.get("status", "")))
         if status in counts:

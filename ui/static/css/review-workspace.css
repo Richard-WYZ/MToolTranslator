@@ -125,4 +125,34 @@ mark { color: inherit; background: #ffe592; border-radius: 2px; }
     background: #fff9ea; color: #78470b; font-size: 13px; line-height: 1.55;
 }
 #draft-conflict { margin-top: 10px; display: block; }
-#draft-conflict pre { font: inherit; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 160px; overflow: auto; }
+#draft-conflict pre, .review-comparison pre, #editor-sample pre {
+    margin: 5px 0; font: inherit; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 160px; overflow: auto;
+}
+.review-comparison { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; margin: 10px 0; }
+.review-comparison > * { min-width: 0; }
+.review-comparison > :first-child { border-right: 1px solid var(--line); padding-right: 12px; }
+.editor-reference, .editor-sample, .review-delivery {
+    font-size: 13px; line-height: 1.6; margin-bottom: 12px; overflow-wrap: anywhere;
+}
+.editor-reference > summary { color: var(--muted); font-weight: 600; }
+.editor-sample, .review-delivery {
+    background: var(--primary-soft); border-left: 3px solid var(--primary);
+    padding: 8px 12px; color: var(--primary-dark);
+}
+#review-selected-count, .selection-warning .btn, #btn-batch-undo { color: var(--primary); }
+#review-selected-count[aria-pressed="true"] { background: var(--primary-soft); }
+.selection-warning { background: var(--warning-soft); color: var(--warning); padding: 7px 9px; margin-top: 6px; }
+.selection-warning #selection-warning-note { display: block; color: inherit; }
+.selection-warning .btn { padding: 0 5px; min-height: 26px; }
+#review-permission { width: min(490px, 82vw); padding: 22px; color: var(--ink); border: 1px solid var(--line); border-radius: var(--radius); }
+#review-permission::backdrop { background: #172b4559; }
+#review-permission p { margin: 12px 0; overflow-wrap: anywhere; }
+#review-permission .button-row { margin-top: 18px; justify-content: flex-end; }
+.ai-review-scope-row .hint { flex: 1; min-width: 240px; }
+@media (max-width: 1180px) {
+    .filter-tabs { gap: 1px; }
+    .filter-tabs > button[data-filter] { padding-inline: 7px; }
+    .review-toolbar-line { gap: 9px; }
+    .review-toolbar-actions .btn { padding-inline: 9px; }
+    .retry-config select { max-width: 240px; }
+}

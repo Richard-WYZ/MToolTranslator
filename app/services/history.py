@@ -21,6 +21,7 @@ from app.services.files import (
 from app.services.task_coordinator import AI_REVIEW_ACTIVE_STATUSES, TRANSLATION_ACTIVE_STATUSES
 from translation import checkpoint
 from translation.checkpoint import store
+from translation.models.router import connection_changed
 from translation.review.ai import ai_review_store_path
 
 Stamp = tuple[int, int, int] | None
@@ -152,12 +153,27 @@ def _checkpoint_summary(path: Path, stamp: Stamp, journal_stamp: Stamp) -> dict:
     stats = data["stats"]
     completed = int(stats["completed"])
     total = int(stats.get("total") or data.get("total") or 0)
+    config = data.get("model_configuration") or {}
+    interruption = data.get("interruption") or {}
+    # Avoid loading every large checkpoint a second time just to establish
+    # that a finished file agrees. Only divergent/partial pairs need a diff.
+    signature = ""
+    entries = data["entries"]
+    if not malformed and len(entries) == total and total:
+        ordered = [entries.get(f"{i}_0") for i in range(total)]
+        if all(isinstance(e, dict) for e in ordered):
+            signature = _content_signature([(e.get("original"), e.get("translated")) for e in ordered])
     return {
         "file_path": source, "file_name": Path(source).name, "file_type": "json",
         "checkpoint_path": str(path), "task_id": str(data.get("task_id") or ""),
         "model": str(data.get("model") or ""), "prompt_style": str(data.get("prompt_style") or ""),
         "translate_columns": data.get("translate_columns", []), "updated_at": str(data.get("updated_at") or ""),
         "total": total, "completed": completed, "review_required": int(stats["failed"]),
+        "_connection": {key: config[key] for key in ("provider", "base_url", "api_profile_id") if key in config},
+        "interruption": str(interruption.get("message") or ""),
+        "pending": max(0, total - completed),
+        "_signature": signature,
+        "usage_totals": data.get("usage_totals") or data.get("token_usage") or {},
         "translated_needs_review": int(stats["translated_needs_review"]),
         "review_queue_size": int(stats["review_queue_size"]), "token_usage": data.get("token_usage", {}),
         "damaged": malformed or total < 0 or (total > 0 and completed > total),
@@ -197,12 +213,17 @@ def _matching_text(original: dict, translated: dict) -> bool:
             and all(isinstance(value, str) for value in translated.values()))
 
 
+def _content_signature(pairs: list) -> str:
+    return hashlib.sha256(json.dumps(pairs, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
+
+
 @lru_cache(maxsize=512)
-def _matching_files(source: Path, source_stamp: Stamp, output: Path, output_stamp: Stamp) -> bool:
+def _matching_files(source: Path, source_stamp: Stamp, output: Path, output_stamp: Stamp) -> str:
     try:
-        return _matching_text(_read_json(source), _read_json(output))
+        original, translated = _read_json(source), _read_json(output)
+        return _content_signature(list(translated.items())) if _matching_text(original, translated) else ""
     except _INVALID:
-        return False
+        return ""
 
 
 def backup_bytes(file_path: str, upload_dir: str | Path | None) -> bytes:
@@ -298,6 +319,7 @@ def _classify(item: dict, task: Any, review_active: bool, batch_active: bool) ->
     source = item["file_path"]
     path, output = Path(source), Path(translated_path(source))
     has_checkpoint = bool(item.get("checkpoint_path"))
+    expected = item.pop("_signature", "")
     source_stamp, output_stamp = _stamp(path), _stamp(output)
     item.update(
         file_name=path.name, file_exists=bool(source_stamp and path.is_file()),
@@ -311,13 +333,21 @@ def _classify(item: dict, task: Any, review_active: bool, batch_active: bool) ->
     if not item["file_exists"]:
         item.update(history_state="missing", history_note="工作副本缺失，保留了项目记录")
         return
-    if item["output_exists"] and not _matching_files(path, source_stamp, output, output_stamp):
+    actual = _matching_files(path, source_stamp, output, output_stamp) if item["output_exists"] else ""
+    if item["output_exists"] and not actual:
         item.update(history_state="damaged", history_note="译文文件受损或条目顺序已变化")
         return
     if item.get("damaged"):
         item.update(history_state="damaged", history_note="断点异常，已保留现有文件")
         item["can_view_output"] = item["output_exists"] and not item["trashed_at"]
         return
+    if has_checkpoint and item["output_exists"] and not item["trashed_at"] and actual != expected:
+        from app.services.versions import conflict_count
+        conflicts = conflict_count(source)
+        if conflicts:
+            item.update(history_state="conflict", conflicts=conflicts,
+                        history_note=f"{conflicts} 条译文与断点有差异，请比较版本")
+            return
     if item["output_exists"]:
         try:
             item["review_resume"] = _review_resume(source, _stamp(Path(ai_review_store_path(source))))
@@ -343,14 +373,18 @@ def _classify(item: dict, task: Any, review_active: bool, batch_active: bool) ->
     if item.get("model") == "imported" and not item["output_exists"]:
         item.update(history_state="damaged", history_note="缺少已导入的译文副本，保留了原始导入文件")
         return
-    if task and task.status in {"error", "stopped", "cancelled", "interrupted"}:
+    if item.get("interruption"):
+        item.update(history_state="interrupted", status="interrupted", history_note=item["interruption"])
+    elif task and task.status in {"error", "stopped", "cancelled", "interrupted"}:
         item.update(history_state="interrupted", status=task.status, history_note="上次翻译已停止")
     elif not item.get("total") or item.get("completed", 0) < item["total"]:
         item.update(history_state="incomplete", history_note="仍有条目未翻译")
     else:
         item.update(status="completed", history_state="review" if item.get("review_queue_size") else "completed")
         return
-    item["recoverable"] = has_checkpoint and item.get("model") != "imported"
+    item["recoverable"] = has_checkpoint and item.get("model") not in {"imported", "incremental"}
+    if item.get("model") == "incremental":
+        item.update(import_only=True, history_note="已继承旧译，可继续翻译剩余条目")
 
 
 def active_batch_paths(batches: Mapping[str, Any]) -> set[str]:
@@ -401,6 +435,8 @@ def list_projects(
     active_batches = active_batch_paths(batches)
     result = {"sessions": [], "trashed": []}
     for key, item in records.items():
+        config = item.pop("_connection", {})
+        item["connection_changed"] = bool(config) and connection_changed(str(item.get("model") or ""), config)
         task = latest.get(key)
         if task and (task.status in TRANSLATION_ACTIVE_STATUSES or not item.get("checkpoint_path")):
             progress = getattr(task, "progress", None) or {}
@@ -417,8 +453,19 @@ def list_projects(
         try:
             item.update(session_project_info(item["file_path"]))
             _classify(item, task, key in reviews, key in active_batches)
-        except _INVALID:
+        except (HTTPException, *_INVALID):
             item.update(history_state="damaged", status="incomplete", history_note="项目读取异常，请检查文件")
+        if upload_dir and Path(item["file_path"]).parent.parent == Path(upload_dir).resolve():
+            item["size_bytes"] = sum(
+                stamp[2] for path in _project_artifacts(item["file_path"])
+                if not _is_link(path) and (stamp := _stamp(path)) is not None
+            )
+            if not item["trashed_at"] and item["history_state"] not in {"active", "missing", "damaged", "conflict"}:
+                try:
+                    copies = temporary_copies(item["file_path"], upload_dir)
+                    item["temporary_bytes"] = sum(copy.stat().st_size for copy in copies)
+                except (HTTPException, OSError):
+                    item["temporary_bytes"] = 0
         if (item["history_state"] != "active" and
                 (item["trashed_at"] or item.get("damaged") or item["can_rebuild"] or item["history_state"] == "missing")):
             try:
@@ -507,6 +554,37 @@ def _project_artifacts(file_path: str) -> tuple[Path, ...]:
         Path(checkpoint.get_glossary_path(file_path)), Path(checkpoint.get_checkpoint_journal_path(file_path)),
         Path(ai_review_store_path(file_path)),
     )
+
+
+def temporary_copies(file_path: str, upload_dir: str | Path | None) -> list[Path]:
+    """Only abandoned, byte-identical staging files are disposable.
+
+    A different temporary version can be the only copy of an interrupted
+    write. Retain it, all journals, user files and unexpected filenames.
+    """
+    if not upload_dir:
+        return []
+    from translation.review import review_report_path
+
+    source = Path(file_path)
+    if source.parent.parent != Path(upload_dir).resolve() or not load_session_metadata(file_path):
+        return []
+    require_internal_files(file_path, upload_dir)
+    names = (
+        (r"\.tmp_translation_[a-z_0-9]{8}\.json", Path(translated_path(file_path))),
+        (r"\.review-[a-z_0-9]{8}\.tmp", Path(review_report_path(file_path))),
+        (re.escape(SESSION_METADATA_FILENAME) + r"\.[0-9a-f]{32}\.tmp", source.parent / SESSION_METADATA_FILENAME),
+    )
+    copies = []
+    for temp in source.parent.iterdir():
+        target = next((p for pattern, p in names if re.fullmatch(pattern, temp.name)), None)
+        if not target or not target.is_file() or temp == source or _is_link(temp) or not temp.is_file():
+            continue
+        if temp.stat().st_nlink != 1 or temp.stat().st_size != target.stat().st_size:
+            continue
+        if temp.read_bytes() == target.read_bytes():
+            copies.append(temp)
+    return copies
 
 
 def _validate_removal_root(source: Path, upload_dir: str | Path | None) -> None:

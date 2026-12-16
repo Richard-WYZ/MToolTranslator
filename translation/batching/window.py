@@ -73,7 +73,7 @@ def collect_json_batch_window(
 
         if manual or is_completed_entry(cp_entry, current_source):
             translated = cp_entry.get("translated", current_source)
-            deterministic = "" if manual else deterministic_translation(current_source)
+            deterministic = "" if manual or cp_entry.get("adopted_translation") else deterministic_translation(current_source)
             if deterministic and (deterministic != translated or cp_entry.get("issues")):
                 translated = deterministic
                 save_or_buffer_progress(

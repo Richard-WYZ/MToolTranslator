@@ -1,16 +1,36 @@
 # -*- mode: python ; coding: utf-8 -*-
 import sys
 import os
+from pathlib import Path
 from PyInstaller.building.build_main import Analysis, PYZ, EXE, COLLECT
 
 block_cipher = None
 root = os.path.abspath('.')
+version_info = None
+if sys.platform == "win32":
+    from PyInstaller.utils.win32 import versioninfo as vi
+    version_text = Path("VERSION").read_text(encoding="utf-8").strip()
+    numeric = tuple(map(int, version_text.split("-")[0].split("."))) + (0,)
+    version_info = vi.VSVersionInfo(
+        ffi=vi.FixedFileInfo(filevers=numeric, prodvers=numeric),
+        kids=[
+            vi.StringFileInfo([vi.StringTable("080404B0", [
+                vi.StringStruct("FileDescription", "MTool 汉化工具"),
+                vi.StringStruct("ProductName", "MToolTranslator"),
+                vi.StringStruct("OriginalFilename", "MToolTranslator.exe"),
+                vi.StringStruct("ProductVersion", version_text),
+                vi.StringStruct("FileVersion", version_text),
+            ])]),
+            vi.VarFileInfo([vi.VarStruct("Translation", [2052, 1200])]),
+        ],
+    )
 
 a = Analysis(
     ['main.py'],
     pathex=[root],
     binaries=[],
     datas=[
+        ('VERSION', '.'),
         ('ui/static', 'ui/static'),
         ('ui/templates', 'ui/templates'),
     ],
@@ -50,6 +70,7 @@ pyz = PYZ(a.pure, a.zipped_data, cipher=block_cipher)
 exe = EXE(
     pyz, a.scripts, a.binaries, a.zipfiles, a.datas, [],
     name='MToolTranslator',
+    version=version_info,
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,

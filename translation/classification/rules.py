@@ -17,7 +17,7 @@ from translation.quality.refusal import has_japanese
 
 
 SHORT_LABEL_MAX_CHARS = 40
-CLASSIFICATION_VERSION = "classification-v10-game-fields-halfwidth"
+CLASSIFICATION_VERSION = "classification-v11-confirmed-labels"
 SOURCE_JAPANESE_RE = TARGET_SCRIPT_RE
 PURE_CJK_RE = re.compile(r"^[\u3400-\u4dbf\u4e00-\u9fff\u3005\u3006\u3024]+$")
 LONG_FORM_MARKERS = ("\u3002", "\u300c", "\u300d", "\u300e", "\u300f")
@@ -70,16 +70,21 @@ def normalize_model_source(text: str) -> str:
 
 def deterministic_translation(text: str, glossary: Any | None = None) -> str:
     """Return a safe rule-based translation, or empty string when a model is needed."""
+    terms = getattr(glossary, "terms", None)
+    if terms and text and text.strip() in terms:
+        direct = glossary.apply_post_translation(text, text)
+        if direct != text:
+            return direct
     if text and not has_source_japanese(text):
         return text
 
-    fixed = exact_fixed_translation(text)
+    fixed = exact_fixed_translation(text) or exact_japanese_menu_translation(text)
     if fixed:
+        if terms:
+            direct = glossary.apply_post_translation(text, text)
+            if direct != text and not has_japanese(direct):
+                return direct
         return fixed
-
-    fixed_menu = exact_japanese_menu_translation(text)
-    if fixed_menu:
-        return fixed_menu
 
     grammatical_fragment = exact_grammatical_fragment_translation(text)
     if grammatical_fragment:
@@ -103,7 +108,9 @@ def deterministic_translation(text: str, glossary: Any | None = None) -> str:
         return text
 
     if glossary is not None:
-        deterministic = apply_fixed_translations(glossary.apply_post_translation(text, text))
+        direct = glossary.apply_post_translation(text, text)
+        hits = glossary.find_hits(text) if direct != text and hasattr(glossary, "find_hits") else ()
+        deterministic = apply_fixed_translations(direct, term_hits=hits)
         if deterministic != text and not has_japanese(deterministic) and not english_residue(deterministic):
             return deterministic
 

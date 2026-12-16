@@ -158,10 +158,13 @@ def test_retest_only_matching_failures_and_local_outage_does_not_mark_untested_r
 ''')
 
 
-def test_benchmark_button_starts_directly_and_keeps_requested_depth_and_enabled_models():
+def test_benchmark_starts_only_explicitly_selected_enabled_models():
     run_ui(r'''
 (async () => {
     nodes["benchmark-mode"].value = "deep";
+    await nodes["btn-benchmark-start"].listeners.click();
+    assert.equal(requests.length, 0, "Enabling models must not opt them all into a paid test");
+    nodes["btn-benchmark-all"].listeners.click();
     await nodes["btn-benchmark-start"].listeners.click();
     assert.equal(requests.length, 1);
     assert.equal(requests[0].path, "/settings/benchmark/start");
@@ -204,6 +207,7 @@ def test_direct_model_actions_keep_running_empty_selection_save_failure_and_requ
     assert.equal(context.state.modelAvailability["api:model-b"].status, "available");
     assert.equal(context.state.settingsBusy, "");
     failBenchmark = true;
+    nodes["btn-benchmark-all"].listeners.click();
     await nodes["btn-benchmark-start"].listeners.click();
     assert.equal(requests.length, 3);
     assert.ok(notices.some(notice => notice.message === "benchmark request failed" && notice.kind === "error"));
@@ -220,6 +224,7 @@ def test_benchmark_start_waiting_for_response_cannot_be_submitted_twice():
         await new Promise(resolve => { release = resolve; });
         return {status: "running"};
     };
+    nodes["btn-benchmark-all"].listeners.click();
     const first = nodes["btn-benchmark-start"].listeners.click();
     const second = nodes["btn-benchmark-start"].listeners.click();
     await settle();
@@ -228,4 +233,59 @@ def test_benchmark_start_waiting_for_response_cannot_be_submitted_twice():
     await Promise.all([first, second]);
     assert.equal(context.state.modelBenchmark.status, "running");
 })().catch(error => { console.error(error); process.exitCode = 1; });
+''')
+
+
+def test_benchmark_picker_separates_provider_selection_budget_and_mode():
+    run_ui(r'''
+(async () => {
+    nodes["benchmark-mode"].value = "standard";
+    context.translationBudget = () => ({max_requests: 5});
+    context.renderBenchmarkPicker(false);
+    assert.equal(nodes["btn-benchmark-start"].disabled, true);
+    nodes["benchmark-add"].listeners.change.call({value: "api:model-b"});
+    context.renderBenchmarkPicker(false);
+    assert.match(nodes["benchmark-plan"].textContent, /40 条.*2 次请求.*5 次请求/);
+    context.state.settings = {active_api_profile: "other"};
+    context.renderBenchmarkPicker(false);
+    assert.equal(nodes["btn-benchmark-start"].disabled, true);
+    nodes["benchmark-add"].listeners.change.call({value: "api:model-a"});
+    nodes["benchmark-add"].listeners.change.call({value: "api:disabled"});
+    await nodes["btn-benchmark-start"].listeners.click();
+    assert.equal(requests.length, 1);
+    assert.deepEqual(Array.from(requests[0].payload.models), ["api:model-a"]);
+    assert.equal(requests[0].payload.budget.max_requests, 5);
+})().catch(error => { console.error(error); process.exitCode = 1; });
+''')
+
+
+def test_benchmark_report_shows_usage_and_hides_unqualified_actions():
+    run_ui(r'''
+context.escapeHtml = value => value;
+context.formatDuration = () => "0s";
+const report = context.renderBenchmarkResult({
+    mode: "standard",
+    token_usage: {budget: {input_price: 10, output_price: 30}},
+    results: [{model: "api:model-a", accepted_per_minute: 123, first_pass_rate: .975,
+        acceptance_rate: .95, critical_rate: .05, truncated_batches: 1, retry_batches: 1, retried_rows: 2,
+        tokens_per_10k: 20000, input_tokens_per_10k: 15000, output_tokens_per_10k: 5000}],
+    recommendations: {auto_applicable: false, warning: "暂无推荐", profiles: {}}
+}, null, false);
+assert.match(report, /123\.0.*97\.5%.*95%.*严重 5%.*2 条补译.*截断 1 批.*20,000 Token.*0\.300/);
+assert.doesNotMatch(report, /data-apply-benchmark/);
+assert.match(report, /暂无推荐/);
+''')
+
+
+def test_identical_strategy_targets_are_merged_and_applied_selection_stays_visible():
+    run_ui(r'''
+context.escapeHtml = value => value;
+const profile = {primary_model: "api:one", fast_model: "api:one", quality_model: "api:one",
+    sensitive_model: "api:one", sensitive_fallback_model: "api:one"};
+const recommendations = {profiles: {quality: profile, balanced: profile, efficiency: profile, nsfw: profile}};
+const cards = context.benchmarkStrategies(recommendations, {profile, strategy: "quality"}, false);
+assert.equal((cards.match(/data-apply-benchmark/g) || []).length, 1);
+assert.match(cards, /相同模型分配已合并/);
+assert.match(cards, /已应用/);
+assert.match(cards, /disabled/);
 ''')

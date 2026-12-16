@@ -106,6 +106,10 @@ function runtimeProfile(profileId) {
     return profiles.find(function (profile) { return profile.id === profileId; }) || null;
 }
 
+function isCloudOllama(item) {
+    return Boolean(item && (item.cloud || item.remote_model || item.remote_host || /[:-]cloud$/i.test(item.id || item.name || "")));
+}
+
 function fillModelSelect(select, models, selected, allowEmpty) {
     select.innerHTML = "";
     if (allowEmpty) {
@@ -132,12 +136,12 @@ function fillModelSelect(select, models, selected, allowEmpty) {
         var option = document.createElement("option");
         option.value = model.id || model.name;
         option.textContent = (model.display_name || modelLabel(model.name))
-            + (provider === "ollama" && /[:-]cloud$/i.test(option.value) ? " · 云模型" : "")
+            + (provider === "ollama" && isCloudOllama(model) ? " · 云模型" : "")
             + (model.manual ? " · 手动添加" : "");
         groups[provider].appendChild(option);
     });
     var values = models.map(function (model) { return model.id || model.name; });
-    if (selected && (values.includes(selected) || (allowEmpty && selected === ""))) select.value = selected;
+    if (values.includes(selected) || (allowEmpty && selected === "")) select.value = selected;
 }
 
 function populateModelSelectors() {
@@ -163,10 +167,14 @@ function populateModelSelectors() {
         if (model.id !== defaultId || !defaultProfile.available) return model;
         return Object.assign({}, model, { display_name: modelLabel(model.id) + "（当前默认）" });
     }), current, false);
+    var connection = state.settings && state.settings.api || {};
+    var routeKey = JSON.stringify([state.settings && state.settings.active_api_profile, connection.base_url]);
     ["fast-model", "sensitive-model", "quality-model"].forEach(function (id) {
-        var target = id === "quality-model" ? "api:qwen3.7-plus" : "api:minimax-m3";
-        fillModelSelect(el(id), apiModels, el(id).value || target, true);
+        var select = el(id);
+        var selection = state.customRouteKey === routeKey ? select.value : "";
+        fillModelSelect(select, apiModels, selection, true);
     });
+    state.customRouteKey = routeKey;
 }
 
 function changePrimaryModel(value) {
@@ -279,13 +287,17 @@ function renderRouteMap() {
     el("route-map").innerHTML = routes.map(function (route) {
         return '<span class="route-chip"><b>' + escapeHtml(route.role) + '</b><span>' + escapeHtml(modelLabel(route.model) || "未选择") + "</span></span>";
     }).join("");
-    var isLocal = state.profile === "local";
+    var model = state.runMode === "saved" && state.projectModel || selectedModel() || "";
+    var isLocal = model.startsWith("ollama:");
+    var cloud = isLocal && isCloudOllama(state.models.find(function (entry) { return entry.id === model; }) || {id: model});
     var provider = activeApiProviderName();
-    el("top-provider").textContent = !translationModelReady() ? "配置模型"
-        : isLocal ? "本地 Ollama" : provider === "联网 API" ? provider : provider + " · API";
+    el("top-provider").textContent = state.projectConnectionChanged && state.runMode === "saved" ? "连接已切换"
+        : isLocal ? (cloud ? "Ollama 云端" : "Ollama") : !translationModelReady() ? "配置模型"
+        : provider === "联网 API" ? provider : provider + " · API";
 }
 
 function invalidatePreflight() {
+    state.runConsent = "";
     state.preflight = null;
     el("preflight-state").textContent = "开始时自动检查";
     el("preflight-empty").textContent = "尚未检查";

@@ -144,6 +144,7 @@ function formatSize(bytes) {
 }
 function formatDuration(seconds) {
     if (seconds == null || !isFinite(seconds)) return "—";
+    if (seconds > 0 && seconds < 1) return "< 1 秒";
     seconds = Math.max(0, Math.round(seconds));
     var hours = Math.floor(seconds / 3600);
     var minutes = Math.floor((seconds % 3600) / 60);
@@ -196,6 +197,7 @@ function showPage(page) {
     });
     document.querySelector(".main").dataset.page = page;
     el("page-title").textContent = PAGE_META[page];
+    el("top-provider").hidden = page === "review";
     updatePageContext();
     if (page === "review") loadReview();
     if (page === "glossary") loadGlossary();

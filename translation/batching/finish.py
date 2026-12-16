@@ -29,7 +29,9 @@ def finish_batch_translation(
     issues: list[dict[str, Any]] = []
     assessment = assess_model_output(translated, original=candidate["protected"])
     if assessment.is_hard_failure:
-        fallback_text = apply_fixed_translations(glossary.apply_post_translation(source_text, source_text))
+        fallback_text = apply_fixed_translations(
+            glossary.apply_post_translation(source_text, source_text), term_hits=candidate.get("term_hits", ()),
+        )
         issues.append(assessment.as_issue())
         return fallback_text, "review_required", issues
     if assessment.is_advisory:
@@ -53,8 +55,8 @@ def finish_batch_translation(
             + ", ".join(f"{item['source']}=>{item['target']}" for item in missing_terms),
         })
     restored = glossary.apply_post_translation(source_text, restored)
-    restored = apply_fixed_translations(restored)
-    restored = apply_source_conditioned_fixes(source_text, restored)
+    restored = apply_fixed_translations(restored, term_hits=candidate["term_hits"])
+    restored = apply_source_conditioned_fixes(source_text, restored, term_hits=candidate["term_hits"])
     issues.extend(new_issues(issues, translation_issues(source_text, restored, short_label=candidate["short_label"])))
     unresolved_names = (
         glossary.unresolved_person_hits(source_text)

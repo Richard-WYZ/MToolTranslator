@@ -4,7 +4,11 @@ import os
 from typing import Any, Callable, TYPE_CHECKING
 
 import translation.usage as token_usage
+from translation import checkpoint
+from translation.batching.interruption import TranslationInterrupted, check_service
+from translation.checkpoint.live import COMMIT_LOCK, live_translation
 from translation.input import load_json_items
+from translation.models.router import selected_profile
 from translation.models.transport import connection_scope
 
 
@@ -35,10 +39,24 @@ def translate_file_for_pipeline(
     items = load_json_items(file_path)
     if not pipeline._is_mtool_json(items):
         raise ValueError("Only flat MTool-style JSON mappings are supported")
-    with token_usage.use_tracker(pipeline._usage_tracker), connection_scope():
+    with (
+        live_translation(file_path),
+        selected_profile(pipeline.model, pipeline._batch_config_override),
+        token_usage.use_tracker(pipeline._usage_tracker),
+        connection_scope(),
+    ):
         glossary_was_frozen = pipeline.glossary.frozen
         try:
-            return pipeline._translate_json(file_path, output_path, progress_callback)
+            result = pipeline._translate_json(file_path, output_path, progress_callback)
+            check_service()
+            return result
+        except TranslationInterrupted as exc:
+            with COMMIT_LOCK:
+                data = checkpoint.load_checkpoint(file_path, share_model_configuration=True)
+                data["interruption"] = {"reason_code": exc.reason_code, "message": str(exc)}
+                data["token_usage"] = pipeline._usage_tracker.snapshot()
+                checkpoint.save_checkpoint(file_path, data)
+            raise
         finally:
             # Also cover failures during workflow setup, before the stage's
             # own finalization block has been entered.

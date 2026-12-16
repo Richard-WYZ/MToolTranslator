@@ -128,6 +128,9 @@ def resolve_execution_profile(
         from translation.benchmark.store import applied_profile
 
         benchmark_profile = applied_profile()
+        if str(benchmark_profile.get("primary_model", "")).startswith("ollama:"):
+            # Local recommendations select the local profile separately.
+            benchmark_profile = {}
         selected_model = str(benchmark_profile.get("primary_model") or QUALITY_PRIMARY_MODEL)
         fast_model = str(benchmark_profile.get("fast_model") or QUALITY_FAST_MODEL)
         quality_model = str(benchmark_profile.get("quality_model") or QUALITY_PRIMARY_MODEL)
@@ -152,6 +155,15 @@ def resolve_execution_profile(
             "api_sensitive_model": sensitive_model,
             "api_sensitive_fallback_model": sensitive_fallback,
         })
+        if benchmark_profile and selected_model.startswith("api:"):
+            # Keep the measured batch size. Applying a recommendation must not
+            # double the payload or immediately jump to ten concurrent requests.
+            cfg.update({
+                "json_batch_size": 20, "max_batch_chars": 1600,
+                "api_concurrency": min(4, max(1, int(cfg.get("api_adaptive_default_maximum", 10)))),
+            })
+            if len(set(benchmark_profile.values()) - {""}) == 1:
+                _configure_single_api(cfg)
         api = third_party_api_config()
         if api.get("preset") == "opendesign_go" or str(api.get("profile_id") or "legacy") != "legacy":
             enabled_catalog = {

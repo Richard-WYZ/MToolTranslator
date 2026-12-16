@@ -1,11 +1,9 @@
 from __future__ import annotations
 
 import os
-import re
 import threading
 import time
 import uuid
-from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any, Callable, Mapping, MutableMapping
 
@@ -13,6 +11,7 @@ from app.services.files import translated_path
 from app.services.model_status import public_model_statuses
 from app.services.models import available_models
 from app.services.review import load_review_context, matching_review_rows
+from app.services.review_delivery import check_delivery, is_device_model, project_model, review_delivery
 from app.services.runtime_profiles import QUALITY_FAST_MODEL, QUALITY_PRIMARY_MODEL, canonical_model_id
 from app.services.task_coordinator import TaskCoordinator, default_task_coordinator
 from translation import checkpoint
@@ -27,13 +26,16 @@ from translation.review.ai import (
     get_ai_review_session,
     load_ai_review_store,
     rollback_ai_review_session,
+    retry_model_items,
     run_ai_review,
     update_ai_review_session_status,
 )
 from translation.usage import UsageTracker, use_tracker
 from translation.review.retry import LOCAL_REPAIR_MODEL
+from translation.review.sample import sample_rows
+from translation.review.examples import ExampleIndex, related_translation_examples as _related_translation_examples
 from translation.terminology import Glossary
-from translation.models.transport import connection_scope
+from translation.models.transport import OperationCancelled, RequestCancellation, cancellation_scope, connection_scope
 from translation.models.router import connection_changed
 
 
@@ -53,6 +55,7 @@ class AIReviewTask:
         quick_retry: bool = False,
         translator: TranslateFunc | None = None,
         reclassification_records: list[dict[str, Any]] | None = None,
+        budget: dict | None = None,
     ):
         self.task_id = task_id
         self.file_path = os.path.abspath(file_path)
@@ -81,11 +84,13 @@ class AIReviewTask:
             "applied": 0,
         }
         self.token_usage: dict[str, Any] = {}
-        self._usage_tracker = UsageTracker()
+        self._usage_tracker = UsageTracker(budget=budget)
+        self.sampled = any(item.get("sample_reasons") for item in self.items)
         self.started_at = 0.0
         self.finished_at = 0.0
         self.updated_at = 0.0
         self._cancel_event = threading.Event()
+        self._cancellation = RequestCancellation()
         self._thread: threading.Thread | None = None
         self._lock = threading.RLock()
         self._persisted_phase = ""
@@ -117,8 +122,9 @@ class AIReviewTask:
 
     def cancel(self) -> None:
         with self._lock:
-            if self.status in AI_REVIEW_ACTIVE_STATUSES:
+            if self.status in {"preparing", "reviewing", "verifying"}:
                 self._cancel_event.set()
+                self._cancellation.cancel()
                 self.status = "stopping"
                 self.phase = "stopping"
                 self.updated_at = time.time()
@@ -144,6 +150,7 @@ class AIReviewTask:
                 "counts": dict(self.counts),
                 "auto_retry": self.auto_retry,
                 "quick_retry": self.quick_retry,
+                "sampled": self.sampled,
                 "retry_rounds": self.retry_rounds,
                 "no_progress_rounds": self.no_progress_rounds,
                 "token_usage": dict(self.token_usage or live_usage),
@@ -159,6 +166,8 @@ class AIReviewTask:
     def _update(self, payload: dict[str, Any]) -> None:
         persist_status = ""
         with self._lock:
+            if self._cancel_event.is_set() and payload.get("status") in {"applying", "finalizing"}:
+                raise AIReviewCancelled()
             self.status = str(payload.get("status") or self.status)
             self.phase = str(payload.get("phase") or self.phase)
             self.current = max(0, int(payload.get("current", self.current) or 0))
@@ -185,20 +194,21 @@ class AIReviewTask:
     def _run_scoped(self) -> None:
         status, error = "completed", ""
         try:
-            result = run_ai_review(
-                task_id=self.task_id,
-                file_path=self.file_path,
-                items=self.items,
-                models=self.models,
-                output_path=translated_path(self.file_path),
-                progress=self._update,
-                cancelled=self._cancel_event.is_set,
-                translator=self.translator,
-                auto_apply=self.auto_apply,
-                auto_retry=self.auto_retry,
-                quick_retry=self.quick_retry,
-                reclassification_records=self.reclassification_records,
-            )
+            with cancellation_scope(self._cancellation):
+                result = run_ai_review(
+                    task_id=self.task_id,
+                    file_path=self.file_path,
+                    items=self.items,
+                    models=self.models,
+                    output_path=translated_path(self.file_path),
+                    progress=self._update,
+                    cancelled=self._cancel_event.is_set,
+                    translator=self.translator,
+                    auto_apply=self.auto_apply,
+                    auto_retry=self.auto_retry,
+                    quick_retry=self.quick_retry,
+                    reclassification_records=self.reclassification_records,
+                )
             from app.services.review import invalidate_review_cache
 
             invalidate_review_cache(self.file_path)
@@ -209,7 +219,7 @@ class AIReviewTask:
                 self.total = int(result.get("total", self.total) or 0)
                 self.current = self.total
                 self.percentage = 100.0
-        except AIReviewCancelled:
+        except (AIReviewCancelled, OperationCancelled):
             status = "cancelled"
         except Exception as exc:
             status, error = "error", str(exc)
@@ -244,12 +254,21 @@ def build_ai_review_items(
 ) -> list[dict[str, Any]]:
     ctx = load_review_context(file_path)
     requested_rows: list[int]
-    if scope == "required":
+    sample: dict[int, list[str]] = {}
+    if scope == "sample":
+        sample = sample_rows(
+            (row, ctx["source_texts"][row]) for row in ctx["rows_by_filter"]["translated"]
+            if not ctx["columns_by_row"][row][0].get("manual_action")
+            and not (ctx["columns_by_row"][row][0].get("ai_review") or {}).get("sampled")
+            and ctx["columns_by_row"][row][0].get("entry_classification") != "composed_multiline"
+        )
+        requested_rows = list(sample)
+    elif scope == "required":
         requested_rows = list(matching_review_rows(ctx, "required"))
     elif scope == "all":
         requested_rows = list(matching_review_rows(ctx, "issues"))
     elif scope == "filter":
-        if quick_retry and filter_name not in ctx["rows_by_filter"]:
+        if filter_name not in ctx["rows_by_filter"]:
             raise ValueError("筛选条件已失效，请重新选择")
         requested_rows = list(matching_review_rows(ctx, filter_name, query, search_scope))
     elif scope == "selected":
@@ -258,6 +277,7 @@ def build_ai_review_items(
         raise ValueError(f"Unsupported AI review scope: {scope}")
 
     items: list[dict[str, Any]] = []
+    examples = None
     for row in requested_rows:
         if row < 0 or row >= ctx["total_rows"]:
             raise ValueError(f"AI review row out of range: {row}")
@@ -265,7 +285,7 @@ def build_ai_review_items(
         if not columns:
             continue
         column = columns[0]
-        if column.get("status") not in {"review_required", "translated_needs_review"}:
+        if scope != "sample" and column.get("status") not in {"review_required", "translated_needs_review"}:
             continue
         if column.get("derived_review"):
             continue
@@ -290,14 +310,17 @@ def build_ai_review_items(
                 "original": ctx["source_texts"][neighbor_row],
                 "translated": ctx["translated_texts"][neighbor_row],
             })
+        if not quick_retry and examples is None and len(requested_rows) > 1:
+            examples = ExampleIndex(ctx["source_texts"], ctx["translated_texts"])
         related = [] if quick_retry else _related_translation_examples(
             row,
             source,
             ctx["source_texts"],
-            ctx["translated_texts"],
+            ctx["translated_texts"], index=examples,
         )
         items.append({
             "row": row,
+            "sample_reasons": sample.get(row, []),
             "source": source,
             "current": str(column.get("translated", "")),
             "status": str(column.get("status", "translated_needs_review")),
@@ -309,7 +332,7 @@ def build_ai_review_items(
             "model_identifier": str(column.get("model_identifier", "")),
             "sensitive": has_explicit_adult_content(source) or any(
                 has_explicit_adult_content(str(neighbor.get("original", "")))
-                for neighbor in neighbors
+                for neighbor in neighbors + related
             ),
         })
     return items
@@ -338,138 +361,65 @@ def _scoped_reclassification_records(
     return build_reclassification_records(file_path, rows=allowed)
 
 
-def _related_translation_examples(
-    row: int,
-    source: str,
-    source_texts: list[str],
-    translated_texts: list[str],
-    *,
-    limit: int = 2,
-) -> list[dict[str, Any]]:
-    """Find bounded current-file examples for repeated names and near-duplicate text."""
-    distinctive = sorted(
-        set(re.findall(r"[A-Za-z]?[\u30a1-\u30fa\u30fc]{4,}", source)),
-        key=len,
-        reverse=True,
+def _review_plan(
+    *, file_path: str, scope: str, rows: list[int] | None, filter_name: str,
+    review_model: str | None, verifier_model: str | None, sensitive_model: str | None,
+    query: str = "", search_scope: str = "both", quick_retry: bool = False,
+) -> tuple[list[dict], list[dict], list[dict], AIReviewModels, dict]:
+    if not Path(translated_path(file_path)).is_file():
+        raise FileNotFoundError("译文尚未生成，请先完成翻译或导入")
+    ctx = load_review_context(file_path)
+    items = build_ai_review_items(
+        file_path, scope=scope, rows=rows, filter_name=filter_name,
+        query=query, search_scope=search_scope, quick_retry=quick_retry,
     )
-    honorific_phrases = sorted(
-        set(re.findall(
-            r"[\u3400-\u9fff]{1,8}(?:\u3055(?:\u30fc|\u301c|\uff5e)*\u3093|\u3061\u3083\u3093|\u304f\u3093|\u69d8|\u3055\u307e)",
-            source,
-        )),
-        key=len,
-        reverse=True,
+    records = [] if quick_retry or scope == "sample" else _scoped_reclassification_records(
+        file_path, scope=scope, rows=rows, filter_name=filter_name, query=query, search_scope=search_scope,
     )
-    current_translation = str(translated_texts[row]) if row < len(translated_texts) else ""
-    unresolved_honorifics = {
-        term for term in honorific_phrases if term in current_translation
-    }
-    honorific_bases = {
-        re.sub(
-            r"(?:\u3055(?:\u30fc|\u301c|\uff5e)*\u3093|\u3061\u3083\u3093|\u304f\u3093|\u69d8|\u3055\u307e)$",
-            "",
-            term,
+    corrected = {int(record["row"]) for record in records}
+    model_items = [item for item in items if item["row"] not in corrected]
+    if quick_retry:
+        models = _retry_models(review_model)
+        model_items = [] if models.review == LOCAL_REPAIR_MODEL else retry_model_items(file_path, model_items)
+        if not model_items:
+            models = _retry_models(LOCAL_REPAIR_MODEL)
+    elif model_items:
+        models = resolve_ai_review_models(
+            review_model=review_model, verifier_model=verifier_model, sensitive_model=sensitive_model,
+            needs_sensitive=any(item.get("sensitive") for item in model_items),
+            original_model=project_model(ctx),
         )
-        for term in honorific_phrases
-    }
-    honorific_bases = {
-        base for base in honorific_bases if len(re.findall(r"[\u3400-\u9fff]", base)) >= 2
-    }
-    stripped_source = source.strip()
-    short_name = (
-        stripped_source
-        if (
-            2 <= len(stripped_source) <= 16
-            and re.fullmatch(r"[\u3040-\u30ff\u3400-\u9fff]+", stripped_source)
-            and len(re.findall(r"[\u3400-\u9fff]", stripped_source)) >= 2
-            and re.search(r"[\u3040-\u30ff]", stripped_source)
-        )
-        else ""
-    )
-    ranked: list[tuple[int, int]] = []
-    if not (short_name or distinctive or honorific_phrases or honorific_bases):
-        return []
-    for candidate_row, candidate_source in enumerate(source_texts):
-        if candidate_row == row:
-            continue
-        translated = str(translated_texts[candidate_row])
-        if not translated or translated == candidate_source or re.search(r"[\u3040-\u30ff]", translated):
-            continue
-        score = 0
-        if short_name and short_name in candidate_source:
-            score = max(score, 100 + len(short_name))
-        for term in distinctive:
-            if term in candidate_source:
-                similarity = int(SequenceMatcher(None, source, candidate_source).ratio() * 50)
-                score = max(score, 20 + len(term) + similarity)
-        for term in honorific_phrases:
-            if term in candidate_source:
-                similarity = int(SequenceMatcher(None, source, candidate_source).ratio() * 50)
-                priority = 200 if term in unresolved_honorifics else 80
-                score = max(score, priority + len(term) + similarity)
-        for base in honorific_bases:
-            if base in candidate_source:
-                exact_base = candidate_source.strip() == base
-                priority = 320 if exact_base else 160
-                score = max(score, priority + len(base))
-        if score:
-            ranked.append((score, candidate_row))
-    ranked.sort(key=lambda item: (-item[0], abs(item[1] - row), item[1]))
-    return [
-        {
-            "row": candidate_row,
-            "position": "related_occurrence",
-            "original": source_texts[candidate_row],
-            "translated": translated_texts[candidate_row],
-        }
-        for _score, candidate_row in ranked[:limit]
-    ]
+    else:
+        models = AIReviewModels(*(["deterministic:classification"] * 4))
+    if model_items and not quick_retry and all(item["sensitive"] for item in model_items):
+        models = AIReviewModels(models.sensitive, models.sensitive_verifier, models.sensitive, models.sensitive_verifier)
+    if ctx["signature"] != load_review_context(file_path)["signature"]:
+        raise RuntimeError("准备期间项目已更新，请重新选择")
+    delivery = review_delivery(file_path, ctx, model_items, models.as_dict(), quick_retry)
+    return items, records, model_items, models, delivery
 
 
 def ai_review_preflight(
-    *,
-    file_path: str,
-    scope: str,
-    rows: list[int] | None,
-    filter_name: str,
-    review_model: str | None,
-    verifier_model: str | None,
-    sensitive_model: str | None,
-    query: str = "",
-    search_scope: str = "both",
+    *, file_path: str, scope: str, rows: list[int] | None, filter_name: str,
+    review_model: str | None, verifier_model: str | None, sensitive_model: str | None,
+    query: str = "", search_scope: str = "both", quick_retry: bool = False,
 ) -> dict[str, Any]:
-    output_path = translated_path(file_path)
-    if not Path(output_path).is_file():
-        raise FileNotFoundError("Translated output does not exist; finish translation first")
-    items = build_ai_review_items(file_path, scope=scope, rows=rows, filter_name=filter_name, query=query, search_scope=search_scope)
-    reclassification_records = _scoped_reclassification_records(file_path, scope=scope, rows=rows, filter_name=filter_name, query=query, search_scope=search_scope)
-    reclassified_rows = {int(record["row"]) for record in reclassification_records}
-    model_items = [item for item in items if int(item.get("row", -1)) not in reclassified_rows]
-    needs_sensitive = any(item.get("sensitive") for item in model_items)
-    models = (
-        resolve_ai_review_models(
-            review_model=review_model,
-            verifier_model=verifier_model,
-            sensitive_model=sensitive_model,
-            needs_sensitive=needs_sensitive,
-        )
-        if model_items
-        else AIReviewModels(
-            "deterministic:classification",
-            "deterministic:classification",
-            "deterministic:classification",
-            "deterministic:classification",
-        )
+    items, reclassification_records, model_items, models, delivery = _review_plan(
+        file_path=file_path, scope=scope, rows=rows, filter_name=filter_name,
+        review_model=review_model, verifier_model=verifier_model, sensitive_model=sensitive_model,
+        query=query, search_scope=search_scope, quick_retry=quick_retry,
     )
-    estimate = estimate_review_usage(model_items)
+    estimate = estimate_review_usage(model_items, quick_retry=quick_retry)
     return {
-        "ok": bool(model_items or reclassification_records),
+        **delivery,
+        "ok": bool(items or reclassification_records),
         "scope": scope,
         "counts": {
-            "total": len(model_items) + len(reclassification_records),
+            "total": len(items) if quick_retry else len(model_items) + len(reclassification_records),
             "requested": len(items),
             "model_entries": len(model_items),
             "system_corrections": len(reclassification_records),
+            "local_only": bool(quick_retry and not model_items),
             "required": sum(item.get("status") == "review_required" for item in items),
             "advisory": sum(item.get("status") == "translated_needs_review" for item in items),
             "sensitive": sum(bool(item.get("sensitive")) for item in model_items),
@@ -485,6 +435,7 @@ def resolve_ai_review_models(
     verifier_model: str | None,
     sensitive_model: str | None,
     needs_sensitive: bool,
+    original_model: str | None = None,
 ) -> AIReviewModels:
     enabled = {
         canonical_model_id(str(item.get("name") or ""))
@@ -496,6 +447,29 @@ def resolve_ai_review_models(
     adult = [model for model in basic if _tested_available(statuses, model, "adult")]
     if not basic:
         raise ValueError("请在设置中测试一个已启用的模型，或直接使用快速重试")
+
+    if original_model is not None:
+        # The desktop keeps review on the original model, including the
+        # verification pass. Additional paid models require an explicit opt-in.
+        automatic = not review_model or review_model == "auto"
+        if automatic and original_model and is_device_model(original_model):
+            basic = [m for m in basic if is_device_model(m)]
+            if not basic:
+                raise ValueError("项目使用本机模型，请先测试本机模型或在检查选项中明确选择其他服务")
+        preferred = original_model or next((m for m in sorted(basic) if is_device_model(m)), "")
+        review = _resolve_requested_model(review_model, basic, preferred=preferred, label="review")
+        all_basic = [m for m in enabled if _tested_available(statuses, m, "basic")]
+        verifier = _resolve_requested_model(verifier_model, all_basic, preferred=review, label="verifier")
+        sensitive = review  # Do not select an unused third model.
+        if needs_sensitive:
+            if sensitive_model in (None, "", "auto"):
+                candidates = [m for m in adult if is_device_model(m)] if is_device_model(review) else adult
+                if not candidates:
+                    raise ValueError("请先测试项目模型的成人内容兼容性，或在检查选项中明确选择已测试的模型")
+                sensitive = _choose_model(candidates, preferred=review)
+            else:
+                sensitive = _resolve_requested_model(sensitive_model, adult, preferred=review, label="sensitive review")
+        return AIReviewModels(review, verifier, sensitive, verifier if needs_sensitive and verifier in adult else sensitive)
 
     review = _resolve_requested_model(review_model, basic, preferred=QUALITY_PRIMARY_MODEL, label="review")
     verifier = _resolve_requested_model(
@@ -553,35 +527,22 @@ def start_ai_review_task(
     query: str = "",
     search_scope: str = "both",
     quick_retry: bool = False,
+    delivery_id: str | None = None,
+    allow_extra: bool = False,
+    require_delivery: bool = False,
+    budget: dict | None = None,
 ) -> AIReviewTask:
-    if quick_retry and not Path(translated_path(file_path)).is_file():
-        raise FileNotFoundError("Missing translated output")
-    items = build_ai_review_items(
-        file_path, scope=scope, rows=rows, filter_name=filter_name,
+    items, reclassification_records, _, models, delivery = _review_plan(
+        file_path=file_path, scope=scope, rows=rows, filter_name=filter_name,
+        review_model=review_model, verifier_model=verifier_model, sensitive_model=sensitive_model,
         query=query, search_scope=search_scope, quick_retry=quick_retry,
     )
-    reclassification_records = [] if quick_retry else _scoped_reclassification_records(
-        file_path, scope=scope, rows=rows, filter_name=filter_name, query=query, search_scope=search_scope,
-    )
+    if require_delivery:
+        check_delivery(delivery, delivery_id=delivery_id, allow_extra=allow_extra)
     if not items and not reclassification_records:
         raise ValueError("所选范围里没有可重试的条目，已跳过人工编辑" if quick_retry else "当前范围没有待检查的条目")
-    reclassified_rows = {int(record["row"]) for record in reclassification_records}
-    model_items = [item for item in items if int(item.get("row", -1)) not in reclassified_rows]
-    models = _retry_models(review_model) if quick_retry else (
-        resolve_ai_review_models(
-            review_model=review_model,
-            verifier_model=verifier_model,
-            sensitive_model=sensitive_model,
-            needs_sensitive=any(item.get("sensitive") for item in model_items),
-        )
-        if model_items
-        else AIReviewModels(
-            "deterministic:classification",
-            "deterministic:classification",
-            "deterministic:classification",
-            "deterministic:classification",
-        )
-    )
+    if scope == "sample":
+        auto_apply = auto_retry = False
     task = AIReviewTask(
         task_id=uuid.uuid4().hex[:12],
         file_path=file_path,
@@ -592,6 +553,7 @@ def start_ai_review_task(
         quick_retry=quick_retry,
         translator=translator,
         reclassification_records=reclassification_records,
+        budget=budget,
     )
     return _start_registered(task, registry, translation_tasks, coordinator)
 
@@ -701,6 +663,7 @@ def persisted_ai_review_progress(file_path: str) -> dict[str, Any] | None:
         "can_rollback": counts["applied"] > 0 and not session.get("rolled_back_at"),
         "auto_retry": bool(request.get("auto_retry", True)),
         "quick_retry": bool(request.get("quick_retry")),
+        "sampled": bool(request.get("sampled")) or any(item.get("sample_reasons") for item in items),
         "retry_rounds": int((session.get("retry") or {}).get("rounds", 0) or 0),
         "no_progress_rounds": int((session.get("retry") or {}).get("no_progress_rounds", 0) or 0),
     }
@@ -714,6 +677,7 @@ def resume_ai_review_task(
     translator: TranslateFunc | None = None,
     translation_tasks: Mapping[str, Any] | None = None,
     coordinator: TaskCoordinator | None = None,
+    budget: dict | None = None,
 ) -> AIReviewTask:
     session = get_ai_review_session(file_path, task_id)
     if not session:
@@ -729,14 +693,16 @@ def resume_ai_review_task(
     saved_connections = request.get("connections") or {}
     if any(connection_changed(model, saved_connections.get(model, {})) for model in model_data.values() if model):
         raise ValueError("连接已切换。请恢复原服务后继续，或从当前列表选择新模型重试。")
+    ctx = load_review_context(file_path)
+    items = [item for item in items if _retry_snapshot_matches(item, ctx)]
+    if not items:
+        raise ValueError("待检查条目已发生变化，请从当前列表重新选择")
     if quick_retry:
-        # A stopped task releases the project for editing. Resume only the same
-        # unresolved source/value pairs, before paying to send any text again.
-        ctx = load_review_context(file_path)
-        items = [item for item in items if _retry_snapshot_matches(item, ctx)]
-        if not items:
-            raise ValueError("这些条目已经发生变化，请从当前列表重新选择")
         _retry_models(model_data.get("review"))
+    elif translator is None:
+        for model in set(model_data.values()):
+            if model and not model.startswith("deterministic:"):
+                _retry_models(model)
     task = AIReviewTask(
         task_id=task_id,
         file_path=file_path,
@@ -752,6 +718,7 @@ def resume_ai_review_task(
         quick_retry=quick_retry,
         translator=translator,
         reclassification_records=[] if quick_retry else list(request.get("reclassification_records") or []),
+        budget=budget,
     )
     return _start_registered(task, registry, translation_tasks, coordinator)
 
@@ -765,7 +732,7 @@ def _retry_snapshot_matches(item: dict[str, Any], ctx: dict[str, Any]) -> bool:
         return False
     column = columns[0]
     return (
-        column.get("status") in {"review_required", "translated_needs_review"}
+        column.get("status") in ({"translated"} if item.get("sample_reasons") else {"review_required", "translated_needs_review"})
         and not column.get("derived_review")
         and item["source"] == column.get("original")
         and item["current"] == column.get("translated")

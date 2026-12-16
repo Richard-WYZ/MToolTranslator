@@ -37,6 +37,46 @@ Custom, multi-model and local profiles can use different settings. The
 preflight count includes candidate lines whose reuse still depends on model
 output. Confirmed terms, checkpoints and repair requests affect actual usage.
 
+## Version 1.0 model comparison
+
+Use the quick mode for six independent probes. Standard mode sends the
+same 40 synthetic game strings to each selected model, in two protected
+batches of 20. API connections can run two batches concurrently. Ollama
+processes them sequentially. Deep mode repeats this three times. Retry
+missing or invalid rows once within the budget. A truncated reply with
+19 valid IDs out of 20 should cost one more input row.
+
+Report accepted strings per minute, first-pass acceptance, critical
+failures, retries, truncations and tokens per 10,000 source characters.
+The gate requires quality of at least 70, success of at least 95%,
+acceptance of at least 90% and no unresolved critical failures. If every
+candidate misses a gate, offer no automatic recommendation. Within the
+efficiency pool, compare token consumption when usage is complete and
+speeds are within 5% of the fastest candidate. Currency estimates use
+the user-supplied prices. A model group can route to different upstream
+models with different prices.
+
+## Incremental translation checks
+
+The 1.0 desktop validation used three local, previously translated MTool
+exports. Each update started with blank values, one modified source and one
+added source. Audit and compare offline, inherit, preview the remaining
+run, then reload the exported working copy. Check the original files are
+byte-identical. Independent runs with the same rules gave identical
+ordered output.
+
+| Original keys | Updated keys | Reused | Local | First-pass candidates |
+| ---: | ---: | ---: | ---: | ---: |
+| 16,443 | 16,444 | 16,432 | 1 | 11 |
+| 20,227 | 20,228 | 20,176 | 3 | 49 |
+| 25,157 | 25,158 | 22,830 | 2,265 | 63 |
+
+Prior failures and unchanged Japanese may still require work. The last
+column is a local preview. The original game text stayed offline. A
+separate synthetic test with 30,000 keys and 27,000 completed rows
+dispatched precisely 3,000 source rows to the mock model. The next
+preview needed zero. Neither check predicts first-time translation cost.
+
 ## Offline comparison
 
 The same 22 MTool exports were read locally with the original and updated

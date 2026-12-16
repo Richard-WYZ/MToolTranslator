@@ -5,8 +5,8 @@ from time import monotonic
 from typing import Any, Callable, TYPE_CHECKING
 import translation.checkpoint as checkpoint
 import translation.usage as token_usage
+from translation.batching.interruption import interrupted
 from translation.batching import BatchJob, BatchTranslationError, candidate_needs_sensitive_repair, reindex_candidates
-from translation.output import write_json_items
 from translation.workflow.aligned_lines import LineTargets, defer_aligned_lines, validate_aligned_lines
 from translation.workflow.parallel_decisions import partition_primary_result
 from translation.workflow.parallel_progress import apply_parallel_results, finalize_parallel_run
@@ -100,6 +100,7 @@ class EventBatchWorkflow:
             batch_cfg.get("api_model_routing_enabled") or batch_cfg.get("api_sensitive_routing_enabled")
         )
         self.single_model_repairs: list[dict[str, Any]] = []
+        self.repair_inflight: dict[int, dict[str, Any]] = {}
         self.deferred_lines: LineTargets = {}
         self.line_fallbacks: list[dict[str, Any]] = []
         self.quality_model = ""
@@ -641,6 +642,8 @@ class EventBatchWorkflow:
     def _dispatch_result(self, job: BatchJob, result: Any) -> list[BatchJob]:
         if job.batch_id.startswith("api_event_single_repair_"):
             payloads = finish_single_model_repair(job, result, self.pipeline._finish_batch_translation)
+            for item in job.candidates:
+                self.repair_inflight.pop(item["idx"], None)
             self.apply_results(
                 job.candidates, payloads, batch_id=job.batch_id,
                 model=str(job.model or self.pipeline.model), retry_count=int(result.attempts) - 1,
@@ -679,6 +682,7 @@ class EventBatchWorkflow:
                 batch_protocol="json", batch_cfg=self.batch_cfg,
             )
             followups.extend(replace(repair, retry_limit=0) for repair in jobs)
+            self.repair_inflight.update((item["idx"], item) for item in self.single_model_repairs)
             self.single_model_repairs.clear()
         return followups
 
@@ -860,6 +864,15 @@ class EventBatchWorkflow:
                 self.pipeline._api_admission_snapshot,
             )
         finally:
+            if interrupted():
+                # An unsent optional repair still has a real primary result.
+                # Preserve its first failure without counting a second call.
+                pending = self.single_model_repairs + list(self.repair_inflight.values())
+                if pending:
+                    self.apply_results(
+                        pending, {item["idx"]: item["_first_pass"] for item in pending},
+                        batch_id="interrupted_repair", model=self.pipeline.model, retry_count=-1,
+                    )
             self.processed_targets = finalize_parallel_run(
                 self.pipeline, file_path=self.file_path, translated_items=self.translated_items,
                 processed_targets=self.processed_targets, total_targets=self.total_targets,
@@ -867,7 +880,7 @@ class EventBatchWorkflow:
                 result_records=self.result_records, deferred_confirmed_terms=self.deferred_confirmed_terms,
             )
 
-        write_json_items(self.translated_items, self.target_path)
+        self.pipeline._writer.ensure_published()
         return self.translated_items
 
 

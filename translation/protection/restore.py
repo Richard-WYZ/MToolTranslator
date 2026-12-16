@@ -39,7 +39,7 @@ def restore_protected_translation(
     # Glossary placeholders are protected again as runtime tokens. Restore
     # __KEEP_* to __PERSON_*/__TERM_* before resolving the glossary target.
     restored = glossary.restore_terms(restored, term_tokens)
-    restored = apply_fixed_translations(restored)
+    restored = apply_fixed_translations(restored, term_hits=term_hits)
     restored = glossary.apply_post_translation(original_text, restored)
     if term_tokens:
         missing_terms = glossary.missing_restored_terms(original_text, restored, term_tokens)

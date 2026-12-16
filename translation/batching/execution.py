@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from typing import Any, Callable
 
+from translation.batching.interruption import check_service, interrupt
 from translation.batching.payloads import (
     BatchTranslationError,
     translate_batch,
@@ -133,6 +134,12 @@ def translate_candidates_with_split(
         try:
             raw = translate_raw(batch, batch_options, batch_protocol, model)
         except Exception as exc:
+            if interrupt(exc, exhausted=True):
+                # Preserve the unambiguous prefix of an earlier partial reply.
+                # The sequential workflow journals it before raising the stop.
+                if translated:
+                    return translated
+                check_service()
             if isinstance(exc, BatchTranslationError) and exc.partial_results:
                 accepted, unresolved = partition_partial_batch(batch, exc)
                 if accepted:

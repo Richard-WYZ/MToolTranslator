@@ -3,7 +3,9 @@ from __future__ import annotations
 import os
 import re
 import threading
+import time
 import unicodedata
+import uuid
 from collections import defaultdict
 from typing import Any, Mapping, MutableMapping
 from weakref import WeakValueDictionary
@@ -66,6 +68,8 @@ _ISSUE_LABELS = {
     "short_fragment_repetition": "片段重复",
     "duplicated_clause": "语句重复",
     "reply_polarity": "肯定与否定相反",
+    "ambiguous_plant_term": "植物与角色译名歧义",
+    "duration_unit": "时间单位改变",
     "suspicious_artifact": "疑似多余字符",
     "composed_dependency_needs_review": "关联行待复核",
     "composed_dependency_review_required": "关联行翻译失败",
@@ -76,6 +80,7 @@ _ISSUE_LABELS = {
     "api_batch_transport_error": "批次请求失败",
     "api_batch_response_error": "模型返回格式异常",
     "api_quota_exhausted": "模型额度已用完",
+    "retranslation_failed": "重译失败，已保留旧译文",
     "api_request_fallback": "接口请求失败后已切换",
     "api_content_filter_fallback": "内容过滤后已切换",
     "api_parallel_batch_retry_failed": "并发批次重试失败",
@@ -89,18 +94,20 @@ _ISSUE_LABELS = {
 }
 _ISSUE_FILTERS = {
     "refusal": {"model_refusal"},
-    "term": {"term_preservation"},
+    "term": {"term_preservation", "ambiguous_plant_term"},
     "english": {"english_residue"},
     "symbol": {"symbol_preservation"},
     "length": {"line_too_long", "too_many_lines"},
     "japanese": {"untranslated_japanese", "identical_japanese_source", "japanese_residue"},
     "format": {
+        "duration_unit",
         "runtime_token_preservation", "symbol_preservation", "line_break_preservation",
         "internal_placeholder_leak", "term_placeholder_leak", "resource_identifier_preservation",
         "numeric_preservation", "numeric_value_preservation", "marker_lost", "marker_loss",
         "version_marker_lost", "missing_output_key", "replacement_character_corruption", "api_batch_response_error",
     },
     "transport": {
+        "retranslation_failed",
         "request_error", "translation_error", "api_request_fallback", "api_content_filter_fallback",
         "api_batch_transport_error", "api_quota_exhausted",
         "api_parallel_batch_retry_failed", "batch_fallback", "batch_fallback_error", "fallback_error",
@@ -110,7 +117,8 @@ _ISSUE_FILTERS = {
 _AI_FILTERS = ("ai_reclassified", "ai_fixed", "ai_confirmed", "ai_unresolved", "ai_conflict", "ai_pending")
 _FILTERS = (
     "all", "translated", "issues", "required", "advisory", "preserved", "violated", "pending",
-    "manual", "draft", "diagnostics", *_ISSUE_FILTERS, *_AI_FILTERS,
+    "manual", "draft", "my_edits", "done", "diagnostics", "batch_undo", "sampled", "sample_attention",
+    *_ISSUE_FILTERS, *_AI_FILTERS,
 )
 
 
@@ -219,6 +227,16 @@ def _column_filters(column: dict) -> set[str]:
         names.add("required" if status == "review_required" else "advisory")
     elif status in {"translated", "pending", "preserved"}:
         names.add(status)
+    if status in {"translated", "preserved"}:
+        names.add("done")
+    if column.get("manual_action"):
+        names.add("my_edits")
+    if column.get("undo_batch"):
+        names.add("batch_undo")
+    if (column.get("ai_review") or {}).get("sampled") and not column.get("manual_action"):
+        names.add("sampled")
+        if column["ai_review"].get("status") in {"suggested", "unresolved"}:
+            names.add("sample_attention")
     if column.get("manual_confirmed"):
         names.add("manual")
     if column.get("manual_action") == "draft":
@@ -257,6 +275,9 @@ def _review_stats(rows: dict[str, list[int]], total_rows: int) -> dict[str, int]
         "required_review": len(rows["required"]),
         "advisory_review": len(rows["advisory"]),
         "system_preserved": len(rows["preserved"]),
+        "pending": len(rows["pending"]),
+        "my_edits": len(rows["my_edits"]),
+        "done": len(rows["done"]),
         "confirmed_translation": len(rows["translated"]),
         "violations_count": len(rows["violated"]),
         "diagnostics_count": len(rows["diagnostics"]),
@@ -274,8 +295,13 @@ def _index_totals(ctx: dict) -> None:
 
 
 def review_totals(ctx: dict) -> dict:
+    batch = max(
+        (ctx["columns_by_row"][row][0]["undo_batch"] for row in ctx["rows_by_filter"]["batch_undo"]),
+        default="",
+    )
     return {
         "stats": ctx["stats"],
+        "undo_batch": batch,
         "filter_counts": {name: len(rows) for name, rows in ctx["rows_by_filter"].items()},
     }
 
@@ -351,7 +377,10 @@ def _labeled_violations(violations: list[dict]) -> list[dict]:
 
 def _review_column(ctx: dict, row: int, entry: dict, translated: str) -> dict:
     source = ctx["source_texts"][row]
-    status = normalized_review_status(entry.get("status", "pending"))
+    previous = (ctx.get("previous_rows") or {}).get(str(row))
+    if not isinstance(previous, (list, tuple)) or len(previous) != 2:
+        previous = ("", "")
+    status = "pending" if entry.get("pending_retranslation") else normalized_review_status(entry.get("status", "pending"))
     violations = review_violations(translated, entry, status, ctx["max_chars"], ctx["max_lines"])
     ai_metadata = ctx["ai_review_by_row"].get(row) or {}
     if ai_metadata and str(ai_metadata.get("translation", "")) != translated:
@@ -377,6 +406,10 @@ def _review_column(ctx: dict, row: int, entry: dict, translated: str) -> dict:
         "updated_at": entry.get("updated_at", ""),
         "ai_review": ai_metadata,
         "manual_action": manual_action,
+        "undo_batch": str((entry.get("manual_batch") or {}).get("id") or "") if manual_action == "accept" else "",
+        "previous_source": str(previous[0] or ""),
+        "previous_translation": str(previous[1] or ""),
+        "pending_retranslation": bool(entry.get("pending_retranslation")),
         "manual_confirmed": status == "translated" and manual_action == "accept",
     }
 
@@ -395,7 +428,8 @@ def _build_review_context(file_path: str, signature: tuple[Any, ...]) -> dict:
         raise HTTPException(status_code=400, detail="Only flat MTool JSON mappings are supported")
     output_path = translated_path(file_path)
     output_items = load_json_items(output_path) if os.path.isfile(output_path) else []
-    cp_entries = checkpoint.load_checkpoint(file_path, share_model_configuration=True).get("entries", {})
+    checkpoint_data = checkpoint.load_checkpoint(file_path, share_model_configuration=True)
+    cp_entries = checkpoint_data.get("entries", {})
     if not isinstance(cp_entries, dict):
         cp_entries = {}
     max_chars, max_lines = output_constraints()
@@ -418,6 +452,9 @@ def _build_review_context(file_path: str, signature: tuple[Any, ...]) -> dict:
         "total_rows": len(original_items),
         "header": ["Key", "Value"],
         "cp_entries": cp_entries,
+        "project_model": str(checkpoint_data.get("model") or ""),
+        "previous_rows": checkpoint_data.get("previous_rows") or {},
+        "project_configuration": checkpoint_data.get("model_configuration") or {},
         "ai_review_by_row": latest_ai_review_by_row(file_path),
         "max_chars": max_chars,
         "max_lines": max_lines,
@@ -610,16 +647,62 @@ def _recompose_edited_lines(ctx: dict, file_path: str, output_items: list, edits
     return records
 
 
-def _apply_edits(file_path: str, edits: list[dict], task: Any) -> dict:
+def _remember_batch(ctx: dict, records: list[dict]) -> None:
+    """Store undo evidence in the same journal entry as the confirmation."""
+    batch_id = f"{time.time_ns():020d}-{uuid.uuid4().hex[:8]}"
+    for record in records:
+        row = record["row"]
+        before = ctx["cp_entries"].get(f"{row}_0")
+        if not before or before.get("original") != record["original"] or before.get("pending_retranslation"):
+            continue
+        if before.get("status") not in _ACTIONABLE_STATUSES or record["manual_review"]["action"] != "accept":
+            continue
+        # Keep the model identity at the normal top-level so checkpoint
+        # compression continues to share it across thousands of selected rows.
+        snapshot = {k: v for k, v in before.items() if k not in {
+            "row", "col", "source_hash", "normalized_source", "output_translation",
+            "validation_issues", "model_configuration", "updated_at", "manual_batch",
+        }}
+        record["model_configuration"] = before.get("model_configuration")
+        record["manual_batch"] = {"id": batch_id, "total": len(records), "before": snapshot}
+
+
+def _undo_records(ctx: dict, batch_id: str) -> tuple[list[dict], int]:
+    records = []
+    total = 0
+    for row in ctx["rows_by_filter"]["batch_undo"]:
+        current = ctx["cp_entries"][f"{row}_0"]
+        batch = current["manual_batch"]
+        if batch.get("id") != batch_id:
+            continue
+        total = max(total, int(batch.get("total") or 0))
+        prior = batch["before"]
+        source = ctx["source_texts"][row]
+        if (prior.get("original") != source or current["translated"] != ctx["output_items"][row][1]
+                or not checkpoint.manual_review_matches(current, source)):
+            continue
+        records.append({**prior, "row": row, "col": 0, "model_configuration": current.get("model_configuration")})
+    return records, max(0, total - len(records))
+
+
+def _apply_edits(
+    file_path: str, edits: list[dict], task: Any, *, remember_batch: bool = False, undo_id: str = "",
+) -> dict:
     ctx = load_review_context(file_path)
     output_path = translated_path(file_path)
     if not os.path.isfile(output_path):
         raise HTTPException(status_code=404, detail="译文文件尚未生成，请先翻译")
     if not ctx["output_aligned"]:
         raise HTTPException(status_code=409, detail="译文文件的键或顺序已变化，请检查文件后重试")
-    records = _prepare_edits(ctx, edits)
+    skipped = 0
+    if undo_id:
+        records, skipped = _undo_records(ctx, undo_id)
+    else:
+        records = _prepare_edits(ctx, edits)
+        if remember_batch:
+            _remember_batch(ctx, records)
     if not records:
-        return {"ok": True, "saved_count": 0, **review_totals(ctx)}
+        return {"ok": True, "saved_count": 0, "skipped": skipped, **review_totals(ctx)}
 
     output_items = ctx["output_items"].copy()
     for record in records:
@@ -640,7 +723,7 @@ def _apply_edits(file_path: str, edits: list[dict], task: Any) -> dict:
         writer.flush()
 
     changes = checkpoint.commit_progress_batch(file_path, records + derived, write_output=write_output)
-    result = {"ok": True, "saved_count": len(records)}
+    result = {"ok": True, "saved_count": len(records), "skipped": skipped}
     if task:
         for entry in changes.values():
             task.update_output_cell(entry["row"], 0, entry["translated"])
@@ -650,7 +733,7 @@ def _apply_edits(file_path: str, edits: list[dict], task: Any) -> dict:
         updated = _snapshot_after_edits(ctx, output_items, changes, _review_signature(file_path))
         _cache_snapshot(file_path, updated)
         result.update(review_totals(updated))
-    if len(records) == 1:
+    if len(records) == 1 and not undo_id:
         record = records[0]
         row = record["row"]
         if task:
@@ -670,6 +753,8 @@ def save_review_edits(
     *,
     tasks: MutableMapping[str, Any],
     ai_review_tasks: Mapping[str, Any] | None,
+    remember_batch: bool = False,
+    undo_id: str = "",
 ) -> dict:
     from app.services.glossary import pause_and_flush_for_edit, resume_after_edit
 
@@ -681,11 +766,19 @@ def save_review_edits(
             task = coordinator.active_translation(tasks, file_path)
             was_running = bool(task and task.status == "running")
             try:
+                if task and undo_id:
+                    raise HTTPException(status_code=409, detail="翻译结束后可以撤销批量确认")
                 if task:
                     if task.status not in ("running", "paused"):
                         raise HTTPException(status_code=409, detail="翻译任务正在切换状态，请稍后再保存")
                     task, was_running = pause_and_flush_for_edit(tasks, file_path)
-                return _apply_edits(file_path, edits, task)
+                    # Acquire after flushing so the worker can finish its last
+                    # write. Register the manual revision before it can resume.
+                    from translation.checkpoint.live import COMMIT_LOCK
+
+                    with COMMIT_LOCK:
+                        return _apply_edits(file_path, edits, task, remember_batch=remember_batch)
+                return _apply_edits(file_path, edits, task, remember_batch=remember_batch, undo_id=undo_id)
             finally:
                 resume_after_edit(task, was_running)
     except HTTPException:

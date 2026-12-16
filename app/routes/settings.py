@@ -90,7 +90,7 @@ def create_router(*, tasks: MutableMapping[str, Any], ai_review_tasks: MutableMa
 
     @router.post("/api/settings/benchmark/start")
     def begin_benchmark(req: SettingsBenchmarkStartRequest, task_id: str | None = Query(None, pattern=ID_PATTERN)):
-        return start_benchmark(req.provider, req.models, req.mode, all_tasks(), task_id=task_id)
+        return start_benchmark(req.provider, req.models, req.mode, all_tasks(), task_id=task_id, budget=req.budget)
 
     @router.post("/api/settings/benchmark/cancel")
     def stop_benchmark(task_id: str | None = Query(None, pattern=ID_PATTERN)):

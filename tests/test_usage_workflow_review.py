@@ -143,7 +143,7 @@ def test_pause_before_file_entry_waits_for_resume(tmp_path, monkeypatch):
 
 def test_resume_invalidates_outputs_when_retry_policy_changes(tmp_path, monkeypatch):
     import json
-    from translation.workflow import json_flow, pipeline as pipeline_module
+    from translation.workflow import resume, pipeline as pipeline_module
 
     source = tmp_path / "game.json"
     source.write_text(json.dumps({"\u98df\u3079\u308b": "\u98df\u3079\u308b"}), encoding="utf-8")
@@ -151,19 +151,20 @@ def test_resume_invalidates_outputs_when_retry_policy_changes(tmp_path, monkeypa
 
     def translate(model, text, **kwargs):
         calls.append(text)
-        return json.dumps([{"i": item["i"], "t": "\u5403"} for item in json.loads(text)])
+        return json.dumps([[i, "吃"] for i, _ in enumerate(json.loads(text))])
 
     monkeypatch.setattr(pipeline_module, "translate_once", translate)
 
     def run():
         TranslationPipeline(
             model="api:test",
+            batch_config_override={"compact_json_protocol": True},
             glossary=Glossary(file_path=str(tmp_path / "glossary.json")),
         ).translate_file(str(source))
 
     run()
     run()
     assert len(calls) == 1
-    monkeypatch.setattr(json_flow, "RETRY_POLICY_VERSION", "changed-policy")
+    monkeypatch.setattr(resume, "RETRY_POLICY_VERSION", "changed-policy")
     run()
     assert len(calls) == 2

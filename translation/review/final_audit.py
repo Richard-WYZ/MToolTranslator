@@ -21,6 +21,8 @@ RECOMPUTED_FINAL_ISSUE_TYPES = {
     "short_fragment_repetition",
     "duplicated_clause",
     "reply_polarity",
+    "ambiguous_plant_term",
+    "duration_unit",
     "context_contamination",
     "contextual_term_pollution",
     "empty_translation",
@@ -150,12 +152,18 @@ def reconcile_final_artifact(
     # Review edits already validate the complete key order. Only the changed
     # leaves and their dependent parents need another linguistic audit.
     audit = range(len(source_keys)) if audited_rows is None else sorted(audited_rows)
+    pending = 0
     for row in audit:
         source_key = source_keys[row]
         entry_key = f"{row}_0"
         entry = entries.get(entry_key, {})
         if not isinstance(entry, dict):
             entry = {}
+        if entry.get("pending_retranslation") or (not entry and data.get("resume_schema")):
+            # Missing records in a partial run have never been submitted.
+            # Auditing their original/blank values would mark them completed.
+            pending += 1
+            continue
         source_text = str(source_key)
         translated = str(output[source_key]) if source_key in output else ""
         if (source_key in output and checkpoint.manual_review_matches(entry, source_text)
@@ -203,7 +211,7 @@ def reconcile_final_artifact(
                 artifact_issues = [issue for issue in artifact_issues if issue["type"] not in inherited]
 
         issues = existing_issues + new_issues(existing_issues, artifact_issues)
-        if any(issue.get("type") == "composed_dependency_review_required" for issue in issues):
+        if any(issue.get("type") in {"composed_dependency_review_required", "retranslation_failed"} for issue in issues):
             status = "review_required"
         elif explicitly_preserved and not artifact_issues:
             status = "preserved"
@@ -230,7 +238,7 @@ def reconcile_final_artifact(
             "entry_classification": entry.get("entry_classification", ""),
             **{
                 name: entry[name] for name in (
-                    "composition_version", "dependencies", "dependency_fingerprint", "ai_review_task_id",
+                    "composition_version", "dependencies", "dependency_fingerprint", "retained_previous", "ai_review_task_id",
                     "ai_review_decision", "ai_review_resolved_issues", "ai_review_rollback_task_id",
                 )
                 if name in entry and entry.get("translated") == translated
@@ -259,7 +267,8 @@ def reconcile_final_artifact(
         "source_entries": len(source_keys),
         "output_entries": len(output_keys),
         "audit_scope": "full" if audited_rows is None else "edited",
-        "audited_rows": len(audit),
+        "audited_rows": len(audit) - pending,
+        "skipped_pending_rows": pending,
         "same_key_order": source_keys == output_keys,
         "missing_key_count": sum(key not in output for key in source_keys),
         "extra_key_count": sum(key not in source for key in output_keys),

@@ -21,6 +21,7 @@ HARD_REVIEW_ISSUE_TYPES = {
     "short_fragment_repetition",
     "duplicated_clause",
     "reply_polarity",
+    "duration_unit",
 }
 
 OPERATIONAL_DIAGNOSTIC_ISSUE_TYPES = {

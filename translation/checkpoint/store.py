@@ -4,14 +4,16 @@ import hashlib
 import json
 import os
 import tempfile
-import threading
 from contextlib import contextmanager
+from functools import wraps
 from copy import deepcopy
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator
 
 from common.paths import runtime_base_dir
+from translation.checkpoint.context import same_translation_settings
+from translation.checkpoint.live import COMMIT_LOCK, active_rows
 
 
 CHECKPOINT_DIR = str(runtime_base_dir() / ".checkpoints")
@@ -24,8 +26,17 @@ LEGACY_STATUS_MAP = {
     "failed_refusal": "review_required",
     "failed_untranslated": "review_required",
 }
-_JOURNAL_LOCK = threading.Lock()
+_JOURNAL_LOCK = COMMIT_LOCK
 _CONTEXT_CACHE: dict[str, dict[str, Any]] = {}
+
+
+def _serialized(operation):
+    """Keep journal replay, compaction and edit publication in one write order."""
+    @wraps(operation)
+    def locked(*args, **kwargs):
+        with _JOURNAL_LOCK:
+            return operation(*args, **kwargs)
+    return locked
 
 
 def _ensure_dir() -> None:
@@ -95,7 +106,7 @@ def is_resumable_entry(
     model_configuration: dict[str, Any],
 ) -> bool:
     """Return whether a completed entry is valid for the exact current run context."""
-    if not is_completed_entry(entry):
+    if not is_completed_entry(entry) or entry.get("pending_retranslation"):
         return False
     assert entry is not None
     if str(entry.get("source_hash", "")) != _source_hash(source):
@@ -107,7 +118,7 @@ def is_resumable_entry(
     if str(entry.get("glossary_version", "")) != glossary_version:
         return False
     previous = entry.get("model_configuration", {})
-    return previous is model_configuration or _canonical_json(previous) == _canonical_json(model_configuration)
+    return same_translation_settings(previous, model_configuration)
 
 
 def _canonical_json(value: Any) -> str:
@@ -181,14 +192,12 @@ def _empty_checkpoint(file_path: str) -> dict[str, Any]:
     }
 
 
+@_serialized
 def load_checkpoint(file_path: str, *, share_model_configuration: bool = False) -> dict[str, Any]:
     """Restore model identities. Only read-only consumers may share the root configuration."""
     cp_path = get_checkpoint_path(file_path)
     data: dict[str, Any]
-    # An import can still be publishing its output or rolling back its
-    # initial checkpoint. Do not expose that transient file to readers.
-    with _JOURNAL_LOCK:
-        stamp = _checkpoint_stamp(cp_path)
+    stamp = _checkpoint_stamp(cp_path)
     if stamp:
         with open(cp_path, "r", encoding="utf-8") as f:
             data = json.load(f)
@@ -244,12 +253,35 @@ def is_derived_composition_review(entry: dict[str, Any]) -> bool:
     )
 
 
+_USAGE_FIELDS = ("prompt_tokens", "completion_tokens", "total_tokens", "request_calls", "calls")
+
+
+def _update_usage_totals(data: dict[str, Any]) -> None:
+    """Fold the current snapshot into a fixed baseline, once per run.
+
+    v0.6 checkpoints only know their latest run. Preserve those known counts
+    and never multiply them when writing repeated progress snapshots.
+    """
+    def reported(field, key):
+        snapshot = data.get(field)
+        value = snapshot.get(key) if isinstance(snapshot, dict) else None
+        return value if isinstance(value, int) and value > 0 else 0
+
+    data["usage_totals"] = {
+        key: reported("usage_before_run", key) + reported("token_usage", key)
+        for key in _USAGE_FIELDS
+    }
+
+
 def _update_checkpoint_stats(data: dict[str, Any]) -> None:
+    _update_usage_totals(data)
     entries = data.setdefault("entries", {})
     stats = data.setdefault("stats", {})
     completed = failed = advisory = 0
     for entry in entries.values():
         if not isinstance(entry, dict):
+            continue
+        if entry.get("pending_retranslation"):
             continue
         status = normalize_status(str(entry.get("status", "")))
         completed += status in FINAL_STATUSES
@@ -258,6 +290,7 @@ def _update_checkpoint_stats(data: dict[str, Any]) -> None:
         failed += status == "review_required"
         advisory += status == "translated_needs_review"
     stats.update(
+        pending=max(0, int(stats.get("total") or 0) - completed),
         completed=completed, failed=failed, translated_needs_review=advisory,
         review_queue_size=failed + advisory,
     )
@@ -354,14 +387,23 @@ def _stage_checkpoint(cp_path: str, data: dict[str, Any]) -> Iterator[str]:
     )
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="") as stream:
-            json.dump({**data, "entries": dict(entries)}, stream, ensure_ascii=False, indent=2)
+            json.dump({**data, "entries": dict(entries)}, stream, ensure_ascii=False, separators=(",", ":"))
+            # The journal is removed after the replacement. Flush its durable
+            # successor first, including on a full disk or interrupted write.
+            stream.flush()
+            os.fsync(stream.fileno())
         yield temp_path
     finally:
         if os.path.exists(temp_path):
             os.remove(temp_path)
 
 
+@_serialized
 def save_checkpoint(file_path: str, data: dict[str, Any]) -> None:
+    live = active_rows(file_path)
+    if live is not None:
+        for row, entry in live.edits.items():
+            data["entries"][f"{row}_0"] = entry
     data["version"] = VERSION
     data["file_path"] = os.path.abspath(file_path)
     data["file_name"] = os.path.basename(file_path)
@@ -369,7 +411,7 @@ def save_checkpoint(file_path: str, data: dict[str, Any]) -> None:
     _update_checkpoint_stats(data)
     cp_path = get_checkpoint_path(file_path)
     journal_path = cp_path + ".journal.jsonl"
-    with _JOURNAL_LOCK, _stage_checkpoint(cp_path, data) as temp_path:
+    with _stage_checkpoint(cp_path, data) as temp_path:
         os.replace(temp_path, cp_path)
         _remember_context(cp_path, data, _checkpoint_stamp(cp_path))
         if os.path.exists(journal_path):
@@ -378,6 +420,7 @@ def save_checkpoint(file_path: str, data: dict[str, Any]) -> None:
 
 def initialize_import(
     file_path: str, records: list[dict[str, Any]], *, write_output: Callable[[], None],
+    model: str = "imported", previous_rows: dict[str, list[str]] | None = None,
 ) -> dict[str, Any]:
     """Create one complete imported checkpoint without replacing existing work.
 
@@ -393,7 +436,9 @@ def initialize_import(
 
     require_new_project()
     data = _empty_checkpoint(file_path)
-    data.update(model="imported", model_configuration={"model": "imported"})
+    data.update(model=model, model_configuration={"model": model})
+    if previous_rows:
+        data["previous_rows"] = previous_rows
     data["stats"]["total"] = len(records)
     for index, record in enumerate(records):
         entry = _progress_entry(data, {"row": index, **record}, data["updated_at"])
@@ -424,6 +469,7 @@ def initialize_import(
     return data
 
 
+@_serialized
 def init_checkpoint(
     file_path: str,
     total: int = 0,
@@ -438,13 +484,14 @@ def init_checkpoint(
     glossary_version: str = "0",
     *,
     share_model_configuration: bool = False,
+    prepare_run: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     data = load_checkpoint(file_path, share_model_configuration=share_model_configuration)
     data["task_id"] = task_id or data.get("task_id", "")
     data["model"] = model or data.get("model", "")
     previous = data.get("model_configuration")
     current = model_configuration or previous or {"model": data["model"]}
-    if share_model_configuration and previous is not current and _canonical_json(previous) == _canonical_json(current):
+    if share_model_configuration and previous is not current and same_translation_settings(previous, current):
         # The workflow can compare the exact same configuration by identity
         # on every resumed row, after checking the persisted value once.
         for entry in data.get("entries", {}).values():
@@ -460,10 +507,16 @@ def init_checkpoint(
         data["file_type"] = file_type
     if total:
         data.setdefault("stats", {})["total"] = total
+    if prepare_run:
+        data["usage_before_run"] = dict(data["usage_totals"])
+        data["token_usage"] = {}
+        data.pop("interruption", None)
+        prepare_run(data)
     save_checkpoint(file_path, data)
     return data
 
 
+@_serialized
 def set_glossary_version(
     file_path: str, glossary_version: str, *,
     update_entries: bool = False, token_usage: dict[str, Any] | None = None,
@@ -479,6 +532,7 @@ def set_glossary_version(
     save_checkpoint(file_path, data)
 
 
+@_serialized
 def set_token_usage(file_path: str, token_usage: dict[str, Any]) -> None:
     data = load_checkpoint(file_path, share_model_configuration=True)
     data["token_usage"] = token_usage or {}
@@ -534,6 +588,7 @@ def _progress_entry(data: dict[str, Any], record: dict[str, Any], now: str) -> d
     return entry
 
 
+@_serialized
 def save_progress(
     file_path: str,
     row: int,
@@ -545,11 +600,14 @@ def save_progress(
     error: str | None = None,
     **metadata: Any,
 ) -> None:
-    data = load_checkpoint(file_path, share_model_configuration=True)
     record = {
         "row": row, "col": col, "original": original, "translated": translated,
         "status": status, "issues": issues, "error": error, **metadata,
     }
+    if active_rows(file_path) is not None:
+        commit_progress_batch(file_path, [record])
+        return
+    data = load_checkpoint(file_path, share_model_configuration=True)
     data.setdefault("entries", {})[f"{row}_{col}"] = _progress_entry(data, record, _now_iso())
     save_checkpoint(file_path, data)
 
@@ -558,6 +616,7 @@ def save_progress_many(file_path: str, records: list[dict[str, Any]]) -> None:
     commit_progress_batch(file_path, records)
 
 
+@_serialized
 def commit_progress_batch(
     file_path: str,
     records: list[dict[str, Any]],
@@ -574,10 +633,20 @@ def commit_progress_batch(
     data = deepcopy(_checkpoint_context(file_path))
     journal_entries: list[tuple[str, dict[str, Any]]] = []
     now = _now_iso()
+    live = active_rows(file_path)
     for record in records:
+        if live is not None and not manual_review_matches(record, record.get("original")):
+            record = live.protect(record)
+            if record is None:
+                continue
         entry = _progress_entry(data, record, now)
         journal_entries.append((f"{entry['row']}_{entry['col']}", entry))
     _append_progress_journal(file_path, journal_entries, context=data, write_output=write_output)
+    if live is not None:
+        # Never lock in a user edit whose own output write failed.
+        for _key, entry in journal_entries:
+            if manual_review_matches(entry, entry["original"]):
+                live.accept_edit(entry)
     return dict(journal_entries)
 
 
@@ -653,7 +722,7 @@ def get_entry(file_path: str, row: int, col: int) -> dict[str, Any] | None:
 
 def is_translated(file_path: str, row: int, col: int) -> bool:
     entry = get_entry(file_path, row, col) or {}
-    return is_completed_status(str(entry.get("status", "")))
+    return not entry.get("pending_retranslation") and is_completed_status(str(entry.get("status", "")))
 
 
 def get_translated_count(file_path: str) -> int:

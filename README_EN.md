@@ -84,10 +84,41 @@ Enter a model ID to skip discovery. See [Model connections and upgrades](docs/mo
   Undo skips later manual edits.
 - Optional AI review can use a second verifier and several rounds. Choose
   quick retry for a single pass through unresolved translations.
-- Reopen a working copy in project history after exporting. Changing models
-  or translation rules can invalidate some machine translations on resume.
+- Both resume buttons use the saved model and preserve usable rows. Change
+  models to fill gaps, or choose a full machine retranslation. A previous
+  version remains in history and manual edits keep priority.
+- Selections spanning search results show how many are outside the current
+  view. Undoing batch confirmation skips subsequent edits. Draft conflicts
+  can be set aside while you review other rows.
+- AI review shows where the data goes, including contextual rows, and
+  asks before expanding the project's delivery scope. The optional spot
+  check samples up to 12 completed translations. Suggestions can be
+  copied into drafts for manual review.
+
+### Game updates and usage limits
+
+Import the new MTool JSON and choose a matching project. Compare the counts,
+then inherit locally or inherit and translate outstanding rows. Reordering
+keys is safe. Only identical sources with usable translations qualify for
+automatic reuse. Changed text may have an earlier translation as a reference.
+Disagreements with translations provided by the new file remain drafts.
+Confirmed terms are carried over. Each version stays separately accessible.
+
+Set optional request, token and spending limits in **用量上限**. Each new
+translation, retry, AI review and benchmark has a separate allowance. The
+request cap is enforced at dispatch. Estimated token usage includes
+reservations for concurrent requests. Prices are per million input and
+output tokens and apply uniformly across models. Check the provider's bill
+for actual charges.
 
 ### Recovery
+
+Exit the desktop app before replacing its executable. Keep the portable
+configuration, model records, `.checkpoints` and `tmp_uploads` in place.
+If the output and checkpoint disagree, use the comparison in project
+history before exporting. Select the checkpoint or keep file differences
+as drafts. The other version is retained separately. Verified redundant
+temporary copies can be removed independently of any project.
 
 Filter project history by **需要恢复**. Browse saved output, resume translation
 or continue an interrupted retry. Unfinished requests can be billed again.

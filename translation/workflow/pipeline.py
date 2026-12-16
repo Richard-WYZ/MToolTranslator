@@ -7,6 +7,7 @@ from copy import deepcopy
 from typing import Any, Callable
 
 import translation.usage as token_usage
+from translation.batching.interruption import check_service
 from translation.batching import (
     BatchJob,
     api_job_is_short_text,
@@ -125,7 +126,10 @@ class TranslationPipeline:
         self._last_progress: dict[str, Any] = {}
         self._writer: TranslationWriter | None = None
         self._short_label_options = {"temperature": 0, "num_predict": 32}
-        self._usage_tracker = token_usage.UsageTracker()
+        self._usage_tracker = token_usage.UsageTracker(
+            budget=(batch_config_override or {}).get("usage_budget"),
+            check_admission=self._check_usage_admission,
+        )
         self._token_usage: dict[str, Any] = self._usage_tracker.snapshot()
         self._resume_context: dict[str, Any] = {
             "translation_direction": "ja-Hans",
@@ -282,6 +286,7 @@ class TranslationPipeline:
         )
 
     def _batch_translate_call(self, model: str, payload: str, system_prompt: str, options: dict[str, Any] | None) -> str:
+        self._check_control_flags()
         return batch_adapter.batch_translate_call(
             model,
             payload,
@@ -601,6 +606,10 @@ class TranslationPipeline:
     @property
     def is_cancelled(self):
         return self._cancel_event.is_set()
+
+    def _check_usage_admission(self) -> None:
+        self._check_control_flags()
+        check_service()
 
     def _check_control_flags(self):
         runtime_adapter.check_pipeline_control_flags(

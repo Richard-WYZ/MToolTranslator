@@ -5,7 +5,10 @@ import requests
 
 from translation.config import ollama_host, system_prompts, think_setting
 import translation.usage as token_usage
-from translation.models.transport import ModelConfigurationError, connection_scope, is_cancellable, request as transport_request
+from translation.models.transport import (
+    ModelConfigurationError, OperationCancelled, check_cancelled, connection_scope, is_cancellable,
+    request as transport_request,
+)
 from translation.models.catalog_cache import CatalogCache
 
 
@@ -120,21 +123,20 @@ def translate_once(model, text, system_prompt="", terminology=None, timeout=60, 
         payload["options"] = {k: v for k, v in options.items() if k != "compact_json_protocol"}
 
     try:
-        request_started = token_usage.record_request_start("ollama", model)
-        try:
+        with token_usage.inference("ollama", model, payload, check_cancelled) as receipt:
             resp = transport_request("ollama", "post", url, json=payload, timeout=(10, timeout), allow_redirects=False)
-        finally:
-            token_usage.record_response_received("ollama", model, request_started)
-        resp.raise_for_status()
-        data = resp.json()
-        token_usage.record("ollama", model, {
-            "prompt_tokens": data.get("prompt_eval_count"),
-            "completion_tokens": data.get("eval_count"),
-        })
+            resp.raise_for_status()
+            data = resp.json()
+            receipt({
+                "prompt_tokens": data.get("prompt_eval_count"),
+                "completion_tokens": data.get("eval_count"),
+            })
         result = data.get("response", "").strip()
         if not result:
             raise ValueError("Ollama 返回空响应")
         return result
+    except (token_usage.BudgetExceeded, OperationCancelled):
+        raise
     except requests.exceptions.ConnectionError as e:
         raise ConnectionError(f"无法连接到 Ollama ({host}): {e}")
     except requests.exceptions.Timeout as e:
@@ -158,7 +160,7 @@ def translate(model, text, system_prompt="", terminology=None, timeout=60, optio
     for attempt in range(3):
         try:
             return translate_once(model, text, system_prompt=system_prompt, terminology=terminology, timeout=timeout, options=options, think=think, response_format=response_format)
-        except ModelConfigurationError:
+        except (ModelConfigurationError, token_usage.BudgetExceeded, OperationCancelled):
             raise
         except requests.exceptions.ConnectionError as e:
             last_error = ConnectionError(f"无法连接到 Ollama ({_host()}): {e}")

@@ -3,6 +3,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Callable
 
+from translation.batching.interruption import check_service, interrupt
+
 
 @dataclass(frozen=True)
 class CellTranslationServices:
@@ -28,8 +30,8 @@ class CellTranslationServices:
     protect_symbols: Callable[..., tuple[str, list[Any]]]
     retry_missing_terms_translation: Callable[..., tuple[str, list[dict[str, str]], list[dict[str, Any]]]]
     translate: Callable[..., str]
-    apply_fixed_translations: Callable[[str], str]
-    apply_source_conditioned_fixes: Callable[[str, str], str]
+    apply_fixed_translations: Callable[..., str]
+    apply_source_conditioned_fixes: Callable[..., str]
     translation_issues: Callable[..., list[dict[str, str]]]
     new_issues: Callable[[list[dict[str, Any]], list[dict[str, str]]], list[dict[str, str]]]
     pollution_issues: Callable[[str, str], list[dict[str, str]]]
@@ -50,10 +52,6 @@ def translate_cell_with_meta(
 ) -> tuple[str, str, list[dict[str, Any]]]:
     if not text or not text.strip():
         return "", "preserved", []
-
-    deterministic = services.deterministic_translation(text)
-    if deterministic:
-        return deterministic, services.status_for_output(text, deterministic), []
 
     deterministic = services.deterministic_translation(text, glossary=services.glossary)
     if deterministic:
@@ -80,6 +78,7 @@ def translate_cell_with_meta(
         else services.compose_system_prompt(services.system_prompt, term_hits=term_hits, strict=False)
     )
 
+    check_service()
     try:
         translated = services.call_translate(
             protected_text,
@@ -94,6 +93,8 @@ def translate_cell_with_meta(
             else:
                 translated = services.fallback_translate(protected_text, file_path, row_idx, col_idx, term_hits)
     except Exception as exc:
+        interrupt(exc, exhausted=True)
+        check_service()
         issues.append({"type": "translation_error", "message": str(exc)})
         try:
             translated = services.fallback_translate(
@@ -105,13 +106,15 @@ def translate_cell_with_meta(
                 primary_failed=True,
             )
         except Exception as fallback_exc:
+            interrupt(fallback_exc, exhausted=True)
+            check_service()
             issues.append({"type": "fallback_error", "message": str(fallback_exc)})
             translated = ""
 
     assessment = services.assess_model_output(translated, original=protected_text)
     if assessment.is_hard_failure:
         fallback_text = services.glossary.apply_post_translation(text, text)
-        fallback_text = services.apply_fixed_translations(fallback_text)
+        fallback_text = services.apply_fixed_translations(fallback_text, term_hits=term_hits)
         fallback_deterministic = services.deterministic_translation(fallback_text, glossary=services.glossary)
         if fallback_deterministic:
             return fallback_deterministic, services.status_for_output(text, fallback_deterministic, issues), issues
@@ -200,8 +203,8 @@ def translate_cell_with_meta(
         })
 
     restored = services.glossary.apply_post_translation(text, restored)
-    restored = services.apply_fixed_translations(restored)
-    restored = services.apply_source_conditioned_fixes(text, restored)
+    restored = services.apply_fixed_translations(restored, term_hits=term_hits)
+    restored = services.apply_source_conditioned_fixes(text, restored, term_hits=term_hits)
     issues.extend(services.new_issues(issues, services.translation_issues(text, restored, short_label=short_label)))
     issues.extend(services.new_issues(issues, services.pollution_issues(text, restored)))
 

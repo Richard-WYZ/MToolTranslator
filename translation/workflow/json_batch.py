@@ -3,8 +3,8 @@ from __future__ import annotations
 from typing import Any, Callable, TYPE_CHECKING
 
 import translation.checkpoint as checkpoint
+from translation.batching.interruption import check_service, interrupted
 from translation.batching import apply_batch_translation_results, default_batch_options
-from translation.output import write_json_items
 from translation.workflow.parallel_progress import finalize_parallel_run
 
 
@@ -101,6 +101,8 @@ def translate_json_batched_workflow(
                 pipeline._resolve_candidate_batch_protocol(configured_protocol, batch_protocol, candidates),
             )
 
+            if interrupted():
+                candidates = [item for item in candidates if item["idx"] in translated_payloads]
             processed_targets, glossary_changed = apply_batch_translation_results(
                 candidates=candidates,
                 translated_payloads=translated_payloads,
@@ -123,6 +125,7 @@ def translate_json_batched_workflow(
 
             checkpoint.save_progress_many(file_path, progress_records)
             progress_records.clear()
+            check_service()
             if glossary_changed:
                 pipeline.glossary.save()
             idx = next_idx
@@ -134,7 +137,7 @@ def translate_json_batched_workflow(
             result_records=progress_records, deferred_confirmed_terms=deferred_confirmed_terms,
         )
 
-    write_json_items(translated_items, target_path)
+    pipeline._writer.ensure_published()
     return translated_items
 
 

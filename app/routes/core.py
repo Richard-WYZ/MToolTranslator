@@ -5,6 +5,8 @@ from pathlib import Path
 from fastapi import APIRouter
 from fastapi.responses import HTMLResponse
 
+from app import app_version
+
 
 def create_router(*, bundle_dir: str | Path) -> APIRouter:
     router = APIRouter()
@@ -17,7 +19,7 @@ def create_router(*, bundle_dir: str | Path) -> APIRouter:
 
     @router.get("/health")
     async def health_check():
-        return {"status": "ok", "app": "MTool 汉化工具"}
+        return {"status": "ok", "app": "MTool 汉化工具", "version": app_version()}
 
     return router
 

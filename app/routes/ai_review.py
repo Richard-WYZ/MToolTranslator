@@ -28,6 +28,22 @@ def create_router(
 ) -> APIRouter:
     router = APIRouter()
 
+    @router.post("/api/review/retry/preflight")
+    def preflight_retry(req: ReviewRetryRequest):
+        _require_ready_file(req.file_path)
+        if translation_task_is_active(translation_tasks, req.file_path):
+            raise HTTPException(status_code=409, detail="请等翻译结束后再重试")
+        try:
+            return ai_review_preflight(
+                file_path=req.file_path, scope=req.scope, rows=req.rows,
+                filter_name=req.filter, query=req.query, search_scope=req.search_scope,
+                review_model=req.model, verifier_model=None, sensitive_model=None, quick_retry=True,
+            )
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (RuntimeError, ValueError) as exc:
+            raise HTTPException(status_code=409 if isinstance(exc, RuntimeError) else 400, detail=str(exc)) from exc
+
     @router.post("/api/review/retry")
     def retry_translations(req: ReviewRetryRequest):
         _require_ready_file(req.file_path)
@@ -48,6 +64,7 @@ def create_router(
                 auto_apply=True,
                 auto_retry=False,
                 quick_retry=True,
+                delivery_id=req.delivery_id, allow_extra=req.allow_extra, require_delivery=True, budget=req.budget,
                 translation_tasks=translation_tasks,
             )
         except FileNotFoundError as exc:
@@ -75,8 +92,8 @@ def create_router(
             )
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except (RuntimeError, ValueError) as exc:
+            raise HTTPException(status_code=409 if isinstance(exc, RuntimeError) else 400, detail=str(exc)) from exc
 
     @router.post("/api/review/ai/start")
     def start_ai_review(req: AIReviewRequest):
@@ -99,8 +116,11 @@ def create_router(
                 sensitive_model=req.sensitive_model,
                 auto_apply=req.auto_apply,
                 auto_retry=req.auto_retry,
+                delivery_id=req.delivery_id, allow_extra=req.allow_extra, require_delivery=True, budget=req.budget,
                 translation_tasks=translation_tasks,
             )
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
         except (RuntimeError, ValueError) as exc:
             raise HTTPException(status_code=409 if isinstance(exc, RuntimeError) else 400, detail=str(exc)) from exc
         return task.progress()
@@ -135,6 +155,7 @@ def create_router(
                 ai_review_tasks,
                 file_path=req.file_path,
                 task_id=task_id,
+                budget=req.budget,
                 translation_tasks=translation_tasks,
             )
         except (RuntimeError, ValueError) as exc:

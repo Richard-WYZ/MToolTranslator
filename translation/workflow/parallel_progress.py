@@ -4,6 +4,7 @@ from __future__ import annotations
 from typing import Any, Callable, TYPE_CHECKING
 
 from translation import checkpoint
+from translation.batching.interruption import interrupted
 from translation.batching import apply_batch_translation_results
 from translation.workflow.composition import finalize_mtool_compositions
 from translation.workflow.glossary_finalize import finalize_glossary_evidence
@@ -65,12 +66,14 @@ def finalize_parallel_run(
         collection_records.clear()
         checkpoint.save_progress_many(file_path, result_records)
         result_records.clear()
-        finalize_glossary_evidence(pipeline, file_path, deferred_confirmed_terms, translated_items)
-        processed_targets = finalize_mtool_compositions(
-            pipeline, file_path=file_path, translated_items=translated_items,
-            processed_targets=processed_targets, total_targets=total_targets,
-            progress_callback=progress_callback,
-        )
+        cancelled = getattr(pipeline, "_cancel_event", None)
+        if not interrupted() and not (cancelled and cancelled.is_set()):
+            finalize_glossary_evidence(pipeline, file_path, deferred_confirmed_terms, translated_items)
+            processed_targets = finalize_mtool_compositions(
+                pipeline, file_path=file_path, translated_items=translated_items,
+                processed_targets=processed_targets, total_targets=total_targets,
+                progress_callback=progress_callback,
+            )
         checkpoint.set_glossary_version(
             file_path, pipeline.glossary.version(), update_entries=True,
             token_usage=pipeline._update_token_usage(),

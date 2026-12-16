@@ -37,6 +37,7 @@ const context = {
             return {ok:!blocked};
         }
         if (path === '/translate/start') return {task_id:'one-task'};
+        if (path === '/recovery/resume') return {task_id:'continued',profile:{primary_model:'api:chosen'}};
         throw new Error('Unexpected request: '+path);
     }},
 };
@@ -74,8 +75,47 @@ context.startPolling=()=>{};
     assert.equal(calls.filter(c=>c.path==='/translate/start').length,1);
     blocked=false;
     await context.startTranslation();
-    assert.equal(calls.filter(c=>c.path==='/translate/start').length,2);
+    assert.equal(calls.filter(c=>c.path==='/translate/start').length,1);
+    assert.equal(calls.filter(c=>c.path==='/recovery/resume').length,1);
+    assert.equal(calls.at(-1).payload.resume_mode,'remaining');
+    assert.equal(calls.at(-1).payload.model,undefined);
+    assert.equal(context.state.taskId,'continued');
+    assert.equal(context.state.projectModel,'api:chosen');
 })().catch(error=>{console.error(error);process.exitCode=1;});
+''')
+
+
+def test_custom_model_routes_stay_off_when_changing_models_or_connections():
+    run_ui_script(r'''
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const vm = require("node:vm");
+const nodes = {};
+const state = {
+    profile: "custom", primaryModel: "api:mine",
+    models: ["mine", "qwen3.7-plus", "minimax-m3"].map(name=>({id:"api:"+name, name, provider:"api"})),
+    settings: {active_api_profile:"first",api:{base_url:"http://localhost:1234/v1"}},
+};
+const ctx = {state, el:id=>nodes[id] ||= {value:""}, localStorage:{getItem:()=>""}};
+vm.createContext(ctx);
+vm.runInContext(fs.readFileSync("ui/static/js/profiles.js","utf8"),ctx);
+ctx.fillModelSelect=(box,models,id)=>{box.value=id;};
+ctx.populateModelSelectors();
+assert.equal(ctx.profileOptions().api_model_routing_enabled,false);
+assert.equal(ctx.profileOptions().api_sensitive_routing_enabled,false);
+nodes["sensitive-model"].value="api:minimax-m3";
+ctx.populateModelSelectors();
+assert.equal(ctx.profileOptions().api_sensitive_model,"api:minimax-m3");
+nodes["sensitive-model"].value="";
+state.primaryModel="api:qwen3.7-plus";
+ctx.populateModelSelectors();
+assert.equal(ctx.profileOptions().api_sensitive_routing_enabled,false);
+nodes["quality-model"].value="api:qwen3.7-plus";
+state.settings.active_api_profile="other";
+ctx.populateModelSelectors();
+assert.equal(ctx.profileOptions().api_model_routing_enabled,false);
+assert.equal(ctx.isCloudOllama({name:"custom", remote_model:"hosted"}),true);
+assert.equal(ctx.isCloudOllama({name:"local"}),false);
 ''')
 
 

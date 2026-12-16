@@ -1,12 +1,9 @@
 from __future__ import annotations
 
-from contextvars import copy_context
-
 import json
 import os
 import re
 import tempfile
-from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -37,7 +34,8 @@ from translation.quality import (
 )
 from translation.quality.status import HARD_REVIEW_ISSUE_TYPES
 from translation.review import write_review_report
-from translation.review.retry import LOCAL_REPAIR_MODEL, retry_candidates
+from translation.review.retry import LOCAL_REPAIR_MODEL, local_repair, retry_candidates
+from translation.review.stage import ReviewStopped, raise_if_stopped, run_stage
 from translation.models.router import connection_identity
 from translation.terminology import Glossary
 
@@ -79,7 +77,7 @@ class AIReviewModels:
         }
 
 
-class AIReviewCancelled(RuntimeError):
+class AIReviewCancelled(ReviewStopped):
     pass
 
 
@@ -135,15 +133,20 @@ def latest_ai_review_by_row(file_path: str) -> dict[int, dict[str, Any]]:
             except (TypeError, ValueError):
                 continue
             row_status = "" if session.get("rolled_back_at") else record.get("result", "")
+            sampled = bool(record.get("sample_reasons"))
+            suggested = sampled and row_status == "fixed" and record.get("before") != record.get("after")
             latest[row] = {
+                "sampled": sampled,
+                "sample_reasons": record.get("sample_reasons") or [],
+                "suggestion": record.get("after", "") if suggested else "",
                 "task_id": session.get("task_id", ""),
                 "quick_retry": bool((session.get("request") or {}).get("quick_retry")),
                 "message": str(record.get("message") or "") if row_status == "unresolved" else "",
-                "status": row_status,
+                "status": "suggested" if suggested else "confirmed" if sampled and row_status == "fixed" else row_status,
                 "decision": record.get("decision", ""),
                 "review_model": record.get("review_model", session.get("models", {}).get("review", "")),
                 "verifier_model": record.get("verifier_model", session.get("models", {}).get("verifier", "")),
-                "translation": record.get("after", ""),
+                "translation": record.get("before" if sampled else "after", ""),
                 "updated_at": session.get("finished_at") or session.get("updated_at") or session.get("started_at", ""),
             }
     return latest
@@ -183,6 +186,7 @@ def begin_ai_review_session(
             "auto_apply": bool(auto_apply),
             "auto_retry": bool(auto_retry),
             "quick_retry": quick_retry,
+            "sampled": any(item.get("sample_reasons") for item in items),
             "reclassification_records": reclassification_records or [],
         },
         "retry": {
@@ -220,24 +224,31 @@ def update_ai_review_session_status(
     save_ai_review_store(file_path, store)
 
 
-def estimate_review_usage(items: Iterable[dict[str, Any]]) -> dict[str, int]:
+def _review_contexts(item: dict[str, Any]) -> list[dict]:
+    related = list(item.get("related") or [])[:2]
+    return related + list(item.get("neighbors") or [])[:4-len(related)]
+
+
+def estimate_review_usage(items: Iterable[dict[str, Any]], *, quick_retry: bool = False) -> dict[str, int]:
+    """Estimate one pass including prompts. Repairs and provider billing can differ."""
     rows = list(items)
-    total_chars = sum(
-        len(str(item.get("source", "")))
-        + len(str(item.get("current", "")))
-        + sum(len(str(value)) for value in item.get("issue_types", []) or [])
-        + sum(len(str(context.get("original", ""))) for context in item.get("neighbors", []) or [])
-        for item in rows
-    )
-    primary_batches = _batch_count(rows, max_items=20, max_chars=3000)
-    verifier_batches = _batch_count(rows, max_items=16, max_chars=3600)
-    # Review prompts include the source/current pair twice and may have one bounded repair.
-    estimated_tokens = max(0, int(total_chars * 2.4) + len(rows) * 90)
-    return {
-        "entries": len(rows),
-        "estimated_requests": primary_batches + verifier_batches,
-        "estimated_tokens": estimated_tokens,
-    }
+    if quick_retry:
+        requests = _batch_count(rows, max_items=16, max_chars=2400)
+        chars = sum(len(row["source"]) for row in rows)
+        # Local repairs can only reduce this first-pass workload.
+        tokens = int(chars * 2.4) + len(rows) * 35 + requests * 300
+    else:
+        primary = _batch_count(rows, max_items=20, max_chars=3000)
+        verifier = _batch_count(rows, max_items=16, max_chars=3600)
+        requests = primary + verifier
+        chars = sum(
+            (len(str(item.get("source", ""))) + len(str(item.get("current", "")))) * 2
+            + sum(len(str(value)) for value in item.get("issue_types", []) or [])
+            + sum(len(str(ctx.get("original", ""))) + len(str(ctx.get("translated", ""))) for ctx in _review_contexts(item))
+            for item in rows
+        )
+        tokens = chars + len(rows) * 150 + primary * 310 + verifier * 260
+    return {"entries": len(rows), "estimated_requests": requests, "estimated_tokens": tokens}
 
 
 def build_deterministic_reclassification_records(
@@ -257,12 +268,14 @@ def build_deterministic_reclassification_records(
         cp_entry = checkpoint_entries.get(f"{row}_0", checkpoint_entries.get((row, 0), {}))
         if not isinstance(cp_entry, dict):
             cp_entry = {}
-        if checkpoint.manual_review_matches(cp_entry, source):
+        if cp_entry.get("pending_retranslation") or checkpoint.manual_review_matches(cp_entry, source):
             continue
         deterministic = deterministic_translation(source, glossary=glossary)
         deterministic_quality_repair = False
         if not deterministic:
-            repaired = apply_source_conditioned_fixes(source, current)
+            repaired = apply_source_conditioned_fixes(
+                source, current, term_hits=glossary.find_hits(source) if glossary else (),
+            )
             if repaired != current and not translation_issues(
                 source, repaired, short_label=looks_like_short_label(source),
             ):
@@ -330,7 +343,13 @@ def run_ai_review(
     quick_retry: bool = False,
     reclassification_records: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    translator = translator or _translate
+    transport = translator or _translate
+
+    def translate_checked(*args, **kwargs):
+        _raise_if_cancelled(cancelled)
+        return transport(*args, **kwargs)
+
+    translator = translate_checked
     if not items and not reclassification_records:
         return _empty_result(task_id, file_path, models)
 
@@ -358,10 +377,16 @@ def run_ai_review(
             items=prepared, models=models, translator=translator, cancelled=cancelled,
             progress=progress, work=work,
         )
-    primary_results = _decode_result_map(work.get("primary", {})) if work.get("primary_complete") else {}
+    sampled = any(item.get("sample_reasons") for item in prepared)
+    if sampled:
+        auto_apply = auto_retry = False
+    active = {item["row"] for item in prepared}
+    primary_results = {k: v for k, v in _decode_result_map(work.get("primary")).items() if k in active}
     if not work.get("primary_complete"):
         primary_results = _run_primary_batches(
-            prepared,
+            [item for item in prepared if item["row"] not in primary_results],
+            previous=primary_results,
+            save=lambda values: _save_session_work(file_path, task_id, primary=values, primary_complete=False),
             models=models,
             translator=translator,
             cancelled=cancelled,
@@ -369,6 +394,7 @@ def run_ai_review(
             progress_offset=deterministic_count,
             progress_total=total,
         )
+        _save_session_work(file_path, task_id, primary=primary_results, primary_complete=False)
         _raise_if_cancelled(cancelled)
 
         retry_items: list[dict[str, Any]] = []
@@ -387,7 +413,7 @@ def run_ai_review(
                     else candidate or item["current"]
                 )
                 retry_items.append(retry_item)
-        if retry_items:
+        if retry_items and not sampled:
             retry_results = _run_primary_batches(
                 retry_items,
                 models=models,
@@ -399,7 +425,7 @@ def run_ai_review(
                 retry=True,
             )
             primary_results.update(retry_results)
-        for item in prepared:
+        for item in (() if sampled else prepared):
             result = primary_results.get(item["row"], {})
             if (
                 ("\n" in item["source"] or "\r" in item["source"])
@@ -422,11 +448,13 @@ def run_ai_review(
         "total": total,
     })
     work = _load_session_work(file_path, task_id)
-    verifier_results = _decode_result_map(work.get("verifier", {})) if work.get("verifier_complete") else {}
+    verifier_results = {k: v for k, v in _decode_result_map(work.get("verifier")).items() if k in active}
     if not work.get("verifier_complete"):
         verifier_results = _run_verifier_batches(
-            prepared,
+            [item for item in prepared if item["row"] not in verifier_results],
             primary_results,
+            previous=verifier_results,
+            save=lambda values: _save_session_work(file_path, task_id, verifier=values, verifier_complete=False),
             models=models,
             translator=translator,
             cancelled=cancelled,
@@ -582,6 +610,23 @@ def run_ai_review(
         "remaining": counts["unresolved"] + counts["conflict"],
         "store_path": ai_review_store_path(file_path),
     }
+
+
+def retry_model_items(file_path: str, items: list[dict]) -> list[dict]:
+    """Exclude proven local repairs before asking permission to send anything."""
+    glossary = Glossary(file_path=checkpoint.get_glossary_path(file_path))
+    remaining = []
+    for item in items:
+        # Avoid full text preparation for rows with no potential rule-based fix.
+        if local_repair(dict(item, glossary=glossary)):
+            prepared = _prepare_item(item, glossary)
+            candidate = local_repair(prepared)
+            if candidate and not _validate_translation(
+                item["source"], candidate, [], short_label=prepared["short_label"],
+            ):
+                continue
+        remaining.append(item)
+    return remaining
 
 
 def _run_quick_retry(
@@ -880,6 +925,7 @@ def _prepare_item(item: dict[str, Any], glossary: Glossary) -> dict[str, Any]:
         "issue_types": [str(value) for value in item.get("issue_types", []) or [] if str(value)],
         "issue_types_for_prompt": [str(value) for value in item.get("issue_types", []) or [] if str(value)],
         "neighbors": list(item.get("neighbors", []) or []),
+        "sample_reasons": list(item.get("sample_reasons") or []),
         "related": list(item.get("related", []) or []),
         "entry_classification": str(item.get("entry_classification", candidate["entry_classification"])),
         "sensitive": bool(item.get("sensitive")) or has_explicit_adult_content(source) or any(
@@ -902,47 +948,25 @@ def _run_primary_batches(
     progress_offset: int,
     progress_total: int,
     retry: bool = False,
+    previous: dict | None = None,
+    save: Callable | None = None,
 ) -> dict[int, dict[str, Any]]:
     batches = _make_batches(items, max_items=5 if retry else 20, max_chars=1800 if retry else 3000)
-    results: dict[int, dict[str, Any]] = {}
-    done = 0
-    workers = min(4, max(1, len(batches)))
-    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="ai-review") as executor:
-        futures = {
-            executor.submit(copy_context().run,
-                _primary_batch_with_fallback,
-                batch,
-                models=models,
-                translator=translator,
-                retry=retry,
-            ): batch
-            for batch in batches
-        }
-        for future in as_completed(futures):
-            _raise_if_cancelled(cancelled)
-            batch = futures[future]
-            try:
-                batch_results = future.result()
-            except Exception as exc:
-                batch_results = {
-                    item["row"]: {
-                        "decision": "unable",
-                        "translation": "",
-                        "issues": [{"type": "ai_review_error", "message": str(exc)}],
-                        "attempts": 2 if retry else 1,
-                        "review_model": models.sensitive if item["sensitive"] else models.review,
-                    }
-                    for item in batch
-                }
-            results.update(batch_results)
-            done += len(batch)
-            progress({
-                "status": "reviewing",
-                "phase": "reviewing",
-                "current": min(progress_total, progress_offset + done),
-                "total": progress_total,
-            })
-    return results
+    return run_stage(
+        batches, previous=previous, save=save,
+        local=models.review.startswith("ollama:") or models.sensitive.startswith("ollama:"),
+        process=lambda batch: _primary_batch_with_fallback(batch, models=models, translator=translator, retry=retry),
+        check_cancelled=lambda: _raise_if_cancelled(cancelled),
+        on_failure=lambda batch: {item["row"]: {
+            "decision": "unable", "translation": "",
+            "issues": [{"type": "ai_review_error", "message": "检查结果无效，请重试"}],
+            "attempts": 2 if retry else 1, "review_model": models.sensitive if item["sensitive"] else models.review,
+        } for item in batch},
+        progress=lambda done: progress({
+            "status": "reviewing", "phase": "reviewing",
+            "current": min(progress_total, progress_offset + done), "total": progress_total,
+        }),
+    )
 
 
 def _primary_batch_with_fallback(
@@ -954,11 +978,8 @@ def _primary_batch_with_fallback(
 ) -> dict[int, dict[str, Any]]:
     """Retry a primary batch on configured alternate models after request/protocol failure."""
     sensitive = bool(items[0].get("sensitive"))
-    candidates = (
-        [models.sensitive, models.sensitive_verifier, models.verifier, models.review]
-        if sensitive
-        else [models.review, models.verifier, models.sensitive, models.sensitive_verifier]
-    )
+    # Keep regular and sensitive traffic on the planned, tested routes.
+    candidates = [models.sensitive, models.sensitive_verifier] if sensitive else [models.review, models.verifier]
     attempted: list[str] = []
     last_error: Exception | None = None
     for model in candidates:
@@ -968,6 +989,7 @@ def _primary_batch_with_fallback(
         try:
             return _primary_batch(items, model=model, translator=translator, retry=retry)
         except Exception as exc:
+            raise_if_stopped(exc)
             last_error = exc
     attempted_text = ", ".join(attempted)
     raise RuntimeError(f"AI primary models failed ({attempted_text}): {last_error}") from last_error
@@ -982,8 +1004,7 @@ def _primary_batch(
 ) -> dict[int, dict[str, Any]]:
     payload_items = []
     for item in items:
-        context_rows = list(item.get("related", []) or [])[:2]
-        context_rows.extend(list(item.get("neighbors", []) or [])[: 4 - len(context_rows)])
+        context_rows = _review_contexts(item)
         contexts = [
             {
                 "position": context.get("position", ""),
@@ -1000,6 +1021,7 @@ def _primary_batch(
             "issues": item.get("issue_types_for_prompt", item["issue_types"]),
             "terms": [{"source": hit["source"], "target": hit["target"]} for hit in item.get("term_hits", [])],
             "context": contexts,
+            **({"check": item["sample_reasons"]} if item.get("sample_reasons") else {}),
         })
     response = translator(
         model,
@@ -1042,46 +1064,25 @@ def _run_verifier_batches(
     progress: ProgressFunc,
     progress_total: int,
     progress_offset: int = 0,
+    previous: dict | None = None,
+    save: Callable | None = None,
 ) -> dict[int, dict[str, Any]]:
     batches = _make_batches(items, max_items=16, max_chars=3600, verifier_payload=primary)
-    results: dict[int, dict[str, Any]] = {}
-    done = 0
-    workers = min(4, max(1, len(batches)))
-    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="ai-verify") as executor:
-        futures = {
-            executor.submit(copy_context().run,
-                _verifier_batch_with_fallback,
-                batch,
-                primary=primary,
-                models=models,
-                translator=translator,
-            ): batch
-            for batch in batches
-        }
-        for future in as_completed(futures):
-            _raise_if_cancelled(cancelled)
-            batch = futures[future]
-            try:
-                batch_results = future.result()
-            except Exception as exc:
-                batch_results = {
-                    item["row"]: {
-                        "choice": "unresolved",
-                        "resolved": [],
-                        "verifier_model": models.sensitive_verifier if item["sensitive"] else models.verifier,
-                        "error": str(exc),
-                    }
-                    for item in batch
-                }
-            results.update(batch_results)
-            done += len(batch)
-            progress({
-                "status": "verifying",
-                "phase": "verifying",
-                "current": min(progress_total, progress_offset + done),
-                "total": progress_total,
-            })
-    return results
+    return run_stage(
+        batches, previous=previous, save=save,
+        local=models.verifier.startswith("ollama:") or models.sensitive_verifier.startswith("ollama:"),
+        process=lambda batch: _verifier_batch_with_fallback(batch, primary=primary, models=models, translator=translator),
+        check_cancelled=lambda: _raise_if_cancelled(cancelled),
+        on_failure=lambda batch: {item["row"]: {
+            "choice": "unresolved", "resolved": [],
+            "verifier_model": models.sensitive_verifier if item["sensitive"] else models.verifier,
+            "error": "验证结果无效，请重试",
+        } for item in batch},
+        progress=lambda done: progress({
+            "status": "verifying", "phase": "verifying",
+            "current": min(progress_total, progress_offset + done), "total": progress_total,
+        }),
+    )
 
 
 def _repair_multiline_by_lines(
@@ -1170,12 +1171,7 @@ def _verifier_batch_with_fallback(
     sensitive = bool(items[0]["sensitive"])
     preferred = models.sensitive_verifier if sensitive else models.verifier
     primary_model = models.sensitive if sensitive else models.review
-    candidates = [
-        preferred,
-        models.sensitive if sensitive else models.sensitive_verifier,
-        models.verifier if sensitive else models.sensitive,
-        primary_model,
-    ]
+    candidates = [preferred, primary_model]
     attempted: list[str] = []
     last_error: Exception | None = None
     for model in candidates:
@@ -1203,6 +1199,7 @@ def _verifier_batch_with_fallback(
                 ))
             return results
         except Exception as exc:
+            raise_if_stopped(exc)
             last_error = exc
     attempted_text = ", ".join(attempted)
     raise RuntimeError(f"AI verifier models failed ({attempted_text}): {last_error}") from last_error
@@ -1231,6 +1228,7 @@ def _verifier_batch(
                 "current": item["current"],
                 "candidate": str(primary.get(item["row"], {}).get("translation", "")),
                 "issues": item["issue_types"],
+                **({"check": item["sample_reasons"]} if item.get("sample_reasons") else {}),
                 "candidate_issues": issue_types(item["row"]),
                 "candidate_blocking_issues": [
                     value for value in issue_types(item["row"]) if value in NON_WAIVABLE_ISSUE_TYPES
@@ -1323,6 +1321,7 @@ def _resolve_record(item: dict[str, Any], primary: dict[str, Any], verifier: dic
     )
     return {
         "row": item["row"],
+        "sample_reasons": list(item.get("sample_reasons") or []),
         "source": item["source"],
         "before": item["current"],
         "after": selected if accepted else item["current"],
@@ -1363,7 +1362,7 @@ def _restore_candidate(item: dict[str, Any], translated: str) -> tuple[str, list
             "message": "Confirmed terminology was not preserved: "
             + ", ".join(f"{term['source']}=>{term['target']}" for term in missing_terms),
         })
-    restored = apply_source_conditioned_fixes(item["source"], restored)
+    restored = apply_source_conditioned_fixes(item["source"], restored, term_hits=item.get("term_hits") or ())
     return restored, issues
 
 
@@ -1418,6 +1417,7 @@ def _primary_prompt(*, retry: bool) -> str:
         "Review Japanese-to-Simplified-Chinese game translations. "
         + retry_rule
         + "For advisory records, keep a correct current translation and revise only when an issue is real. "
+        "When check is present, inspect the listed semantic risks. Flag differences in negation, conditions, values, names and context. "
         "For required records, repair every listed issue from the Japanese source. Context is read-only. "
         "Never add neighboring meaning, names, relationships, symbols, or explanations. Preserve every __KEEP_*, "
         "__SYM_*, __TERM_*, and __PERSON_* placeholder exactly once. Replace meaningful Japanese kana and vocalizations "
@@ -1559,11 +1559,14 @@ def _persist_session(
     })
     if existing is None:
         sessions.append(session)
-    elif (session.get("request") or {}).get("quick_retry") and status == "completed":
+    elif status in {"completed", "candidate_ready"} and isinstance(session.get("request"), dict):
         # Final records contain the full undo log. Keep request flags for history,
         # discard the duplicated request/answer text only after a successful apply.
         session["request"].pop("items", None)
-        session.pop("work", None)
+        session["request"].pop("reclassification_records", None)
+        work = session.pop("work", {})
+        if not session["request"].get("quick_retry"):
+            session["work"] = {key: bool(work.get(key)) for key in ("primary_complete", "verifier_complete")}
     save_ai_review_store(file_path, store)
 
 
