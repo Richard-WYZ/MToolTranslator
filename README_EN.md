@@ -17,6 +17,29 @@ Chinese or inspect and repair an existing translation.
 > availability, or compatibility with every MTool file. Back up the game and
 > original translation files before use.
 
+[Download for Windows x64](https://github.com/Richard-WYZ/MToolTranslator/releases/latest) · [Usage](#usage) · [Model setup and upgrades](docs/model-connections.md#quick-setup)
+
+![Translation workspace with a drop area for MTool JSON, a model selector and optional usage limits](docs/screenshots/translation.png)
+
+<details>
+<summary>See screenshots of translation review, game updates and project history</summary>
+
+These screenshots use a fictional project called *Summer Letters*. The interface is in Simplified Chinese.
+
+**Review translations** — Select a line, compare the Japanese and Chinese text side by side and check matching glossary terms.
+
+![Bilingual editor with status filters, search and matching glossary terms](docs/screenshots/review.png)
+
+**Translate a game update** — Compare the new file with a previous version, reuse existing translations and optionally translate the remaining lines.
+
+![Version comparison showing reusable translations, new lines and likely changes](docs/screenshots/incremental.png)
+
+**Return to an earlier version** — Expand a project to open an older translation or jump to the lines that failed.
+
+![Project history grouped by game with progress and outstanding reviews for each version](docs/screenshots/history.png)
+
+</details>
+
 ## Relationship with MTool
 
 This is not an official MTool project and is not affiliated with, endorsed by,
@@ -72,6 +95,9 @@ Enter a model ID to skip discovery. See [Model connections and upgrades](docs/mo
 
 ### Review and export
 
+- Imported and inherited projects without a translation model process glossary
+  edits locally. Standalone aliases can be updated immediately. Sentences
+  remain available for manual review and existing manual edits are preserved.
 - Open the red failure count in the navigation bar or project history. Search
   the source, translation, or reason, including full-width and half-width
   variants. Use the row number to jump directly to an entry.

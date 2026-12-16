@@ -297,6 +297,7 @@ async function previewGlossaryImpact(offset) {
         el("glossary-detail-note").textContent = !target ? "填写统一译法后预览影响。"
             : !result.target_valid ? "该译法未通过术语检查，请核对后修改。"
             : state.glossary.detailDraftStale ? "当前术语译法已有更新；草稿尚未应用，请核对。"
+            : result.local_only ? "此项目尚未选择模型。只在本机更新独立术语，相关句子保留原译供核对。"
             : "预览只读取当前结果；确认应用后才会更新术语与相关译文。";
         renderGlossaryOccurrences(result);
     } catch (error) {
@@ -312,7 +313,7 @@ async function previewGlossaryImpact(offset) {
 }
 
 function renderGlossaryOccurrences(result) {
-    var effects = { preserved: "已保留原文，不自动替换", derived: "组合文本，随相关片段重新生成", pending: "待翻译时使用确认译法", replace: "整条名称可直接统一，之后重新检查", revalidate: "修改后重新检查，必要时重译" };
+    var effects = { preserved: "已保留原文，不自动替换", manual: "保留人工修改", derived: "组合文本，随相关片段重新生成", pending: "待翻译时使用确认译法", replace: "整条名称可直接统一，之后重新检查", revalidate: result.local_only ? "保留当前译文，供人工核对" : "修改后重新检查，必要时重译" };
     el("glossary-occurrences").innerHTML = result.items.length ? result.items.map(function (item) {
         return '<article class="glossary-example"><div><strong>第 ' + (item.row + 1) + ' 条</strong><span>' + escapeHtml(effects[item.effect] || "相关译文") + '</span></div>'
             + '<div class="glossary-example-pair"><section><label>原文</label><p>' + escapeHtml(item.original) + '</p></section><section><label>当前译文</label><p>' + escapeHtml(item.translated || "尚无译文") + '</p></section></div>'
@@ -343,7 +344,8 @@ async function applyGlossaryDetail(event) {
         el("glossary-detail-title").textContent = source + " · 已确认，会统一使用";
         el("btn-glossary-apply").textContent = "更新并检查译文";
         state.hasUnexportedResult = true;
-        el("glossary-detail-note").textContent = "已应用，检查了 " + Number(result.updated_cells || 0) + " 条相关译文；可打开相关译文继续检查。";
+        el("glossary-detail-note").textContent = (preview.local_only ? "已在本机应用" : "已应用")
+            + "，检查了 " + Number(result.updated_cells || 0) + " 条相关译文。可打开相关译文继续核对。";
         toast(el("glossary-detail-note").textContent, "success");
         await loadGlossary();
         await refreshReviewCount();

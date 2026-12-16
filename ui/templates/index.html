@@ -14,6 +14,7 @@
     <link rel="stylesheet" href="/static/css/simple-workflow.css">
     <link rel="stylesheet" href="/static/css/responsive.css">
     <link rel="stylesheet" href="/static/css/versions.css">
+    <link rel="stylesheet" href="/static/css/glass.css">
 </head>
 <body>
 <svg xmlns="http://www.w3.org/2000/svg" width="0" height="0" aria-hidden="true" class="icon-library">
@@ -28,6 +29,11 @@
     <symbol id="icon-download" viewBox="0 0 24 24"><path d="M4 15v5h16v-5M12 3v12m-5-5 5 5 5-5"/></symbol>
     <symbol id="icon-pause" viewBox="0 0 24 24"><path d="M8 5v14M16 5v14"/></symbol>
     <symbol id="icon-play" viewBox="0 0 24 24"><path d="M7 4v16l13-8Z"/></symbol>
+    <symbol id="icon-translate" viewBox="0 0 24 24"><path d="M2 5h12M8 2v3m3.5 0c-.6 4.6-3.7 8-8.5 10M5 8c1 2.8 3 4.7 6 6m0 7 5-12h1l5 12m-9-4h7"/></symbol>
+    <symbol id="icon-review" viewBox="0 0 24 24"><path d="M12 6C9.5 4.7 6.5 4 2 5v14c4-1 7-.7 10 1 3-1.7 6-2 10-1V5c-4.5-1-7.5-.3-10 1Zm0 0v14M5.5 9l3 .3m-3 3.2 3 .3m7-2.4 3-.6"/></symbol>
+    <symbol id="icon-glossary" viewBox="0 0 24 24"><path d="M19 17H6a2.5 2.5 0 0 0 0 5h13m0-19H6a2.5 2.5 0 0 0-2.5 2.5v14M19 3v14m-1 0v5M9 13l2.7-6h.6l2.7 6m-5-2h4"/></symbol>
+    <symbol id="icon-history" viewBox="0 0 24 24"><path d="M3 4v5h5m-5 0a9 9 0 1 1 .7 7M12 7v5l3 2"/></symbol>
+    <symbol id="icon-folder" viewBox="0 0 24 24"><path d="M3 18V6a2 2 0 0 1 2-2h5l2.5 3H19a2 2 0 0 1 2 2v2M4 20h14a2 2 0 0 0 2-1.5l2.2-7.5H6.1l-2.8 7.7Q3 20 4 20Z"/></symbol>
 </svg>
 <div class="app-shell">
     <header class="app-header">
@@ -37,11 +43,11 @@
                 <strong>MTool 汉化工具</strong>
             </a>
             <nav class="nav-list" aria-label="主导航">
-                <a href="#translate" data-page="translate">翻译任务</a>
-                <a href="#review" data-page="review">原文与译文 <b id="nav-review-count" class="nav-count" title="查看翻译失败的条目" hidden>0</b></a>
-                <a href="#glossary" data-page="glossary">术语库</a>
-                <a href="#history" data-page="history">项目历史</a>
-                <a href="#settings" data-page="settings">设置</a>
+                <a href="#translate" data-page="translate"><svg class="icon" aria-hidden="true"><use href="#icon-translate"/></svg>翻译任务</a>
+                <a href="#review" data-page="review"><svg class="icon" aria-hidden="true"><use href="#icon-review"/></svg>原文与译文 <b id="nav-review-count" class="nav-count" title="查看翻译失败的条目" hidden>0</b></a>
+                <a href="#glossary" data-page="glossary"><svg class="icon" aria-hidden="true"><use href="#icon-glossary"/></svg>术语库</a>
+                <a href="#history" data-page="history"><svg class="icon" aria-hidden="true"><use href="#icon-history"/></svg>项目历史</a>
+                <a href="#settings" data-page="settings"><svg class="icon" aria-hidden="true"><use href="#icon-settings"/></svg>设置</a>
             </nav>
             <div class="server-state" role="status">
                 <i class="status-dot" id="server-dot"></i>
@@ -77,20 +83,29 @@
                 <div class="workspace-main panel">
                     <section class="panel step-panel" id="file-panel">
                         <div id="upload-zone" class="upload-zone" tabindex="0" role="button" aria-describedby="upload-hint">
-                            <svg class="upload-art" aria-hidden="true" viewBox="0 0 132 84" fill="none">
-                                <g stroke-linejoin="round" stroke-width="2">
-                                    <path d="M16 10h58v38H41L29 58V48H16z" fill="#FFF" stroke="#6491DB"/>
-                                    <path d="M58 28h57v38h-10v10L91 66H58z" fill="#2355B5" stroke="#2355B5"/>
-                                    <path d="M106 4v14m-7-7h14M9 61v8m-4-4h8" stroke="#D75F43" stroke-linecap="round"/>
+                            <svg class="upload-art" aria-hidden="true" viewBox="0 0 156 100" fill="none">
+                                <defs>
+                                    <linearGradient id="source-ink" x2=".8" y2="1"><stop stop-color="#fff"/><stop offset="1" stop-color="#d0e3ff" stop-opacity=".76"/></linearGradient>
+                                    <linearGradient id="target-ink" x2=".6" y2="1"><stop stop-color="#689ffa"/><stop offset=".55" stop-color="#4876de"/><stop offset="1" stop-color="#2952b4"/></linearGradient>
+                                    <path id="sparkle" d="M0-10C1-3 3-1 9 0 3 1 1 3 0 10-1 3-3 1-9 0-3-1-1-3 0-10"/>
+                                </defs>
+                                <g font-family="Yu Gothic UI, Microsoft YaHei UI, sans-serif" font-size="27" font-weight="bold" text-anchor="middle" stroke-linejoin="round">
+                                    <g transform="rotate(-8 56 36)">
+                                        <path d="M36 10h40a12 12 0 0 1 12 12v27a12 12 0 0 1-12 12H51L35 72V61a12 12 0 0 1-11-12V22a12 12 0 0 1 12-12Z" fill="url(#source-ink)" stroke="#87b0ed" stroke-width="1.4"/>
+                                        <text x="54" y="45" fill="#315dab" lang="ja">あ</text>
+                                    </g>
+                                    <g transform="rotate(6 101 60)">
+                                        <path d="M82 32h40a12 12 0 0 1 12 12v25a12 12 0 0 1-12 12v11l-16-11H82a12 12 0 0 1-12-12V44a12 12 0 0 1 12-12Z" fill="url(#target-ink)" stroke="#fff" stroke-opacity=".9" stroke-width="1.7"/>
+                                        <text x="102" y="66" fill="#fff">译</text>
+                                    </g>
                                 </g>
-                                <g font-family="Yu Gothic UI, Microsoft YaHei, sans-serif" font-size="24" font-weight="bold" text-anchor="middle">
-                                    <text x="43" y="37" fill="#2355B5" lang="ja">あ</text>
-                                    <text x="86" y="55" fill="white">译</text>
-                                </g>
+                                <use href="#sparkle" x="118" y="16" fill="#d98554"/>
+                                <use href="#sparkle" transform="translate(140 26) scale(.5)" fill="#91ace2"/>
+                                <use href="#sparkle" transform="translate(15 60) scale(.68)" fill="#6897e5"/>
                             </svg>
                             <strong>拖入 ManualTransFile.json</strong>
                             <span id="upload-hint">选择 MTool 导出的日文游戏文本</span>
-                            <span class="choose-file">选择文件</span>
+                            <span class="choose-file"><svg class="icon" aria-hidden="true"><use href="#icon-folder"/></svg>选择文件</span>
                             <input id="file-input" type="file" accept=".json" hidden>
                         </div>
                         <div id="import-note" class="import-note">
